@@ -13,19 +13,20 @@ import sortIndirectArgsCS from '../common/comp/sort-indirect-args.js';
 // as the native renderer rounds, using FP32 arithmetic. The rounding of the WGSL pack2x16float
 // builtin is implementation defined, and drivers differ (NVIDIA 580 and 595 gave different decoder
 // output with it). Packing a value rounded here is exact on any implementation.
+//
+// Adding and subtracting 1.5 * 2^23 times the FP16 step of a magnitude rounds it to that step with
+// the rounding of the FP32 addition. The step is 2^-10 of the power of two of the value (capped, so
+// infinity stays infinite), and 2^-24 in the FP16 subnormal range. The subtracted constant is
+// combined with a zero only known at run time, as shader compilers otherwise fold the addition and
+// the subtraction away.
 const nhtHalfSource = /* wgsl */`
-fn nhtRound16(x: f32) -> f32 {
-    if (abs(x) < 6.103515625e-5) {
-        // the subnormal range has a fixed step of 2^-24
-        return round(x * 16777216.0) * 5.9604644775390625e-8;
-    }
-    let b = bitcast<u32>(x);
-    let r = bitcast<f32>((b + 0xfffu + ((b >> 13u) & 1u)) & 0xffffe000u);
-    // beyond the largest FP16 value, overflow to infinity (computed at run time)
-    return select(r, x * 3.4e38, abs(r) > 65504.0);
-}
-fn nhtRound16v(v: vec2f) -> vec2f {
-    return vec2f(nhtRound16(v.x), nhtRound16(v.y));
+fn nhtRound16v4(v: vec4f, zero: u32) -> vec4f {
+    let bits = bitcast<vec4u>(v);
+    let magic = max(bitcast<vec4f>(min(bits & vec4u(0x7f800000u), vec4u(0x47800000u))) * 12288.0, vec4f(0.75));
+    var r = (abs(v) + magic) - bitcast<vec4f>(bitcast<vec4u>(magic) | vec4u(zero));
+    // beyond the largest FP16 value, overflow to infinity
+    r = select(r, bitcast<vec4f>(vec4u(0x7f800000u | zero)), r > vec4f(65504.0));
+    return bitcast<vec4f>(bitcast<vec4u>(r) | (bits & vec4u(0x80000000u)));
 }
 `;
 
@@ -426,131 +427,152 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_id) lid: vec
 `;
 
 /**
- * A fully connected decoder layer over the latent features of a band of pixels, with FP16 inputs
- * and weights, an FP32 accumulator rounded to FP16 after each tile of 16 inputs (as the native
- * tensor core inference does), and ReLU, or a sigmoid on the final layer.
- *
- * A workgroup computes a tile of 64 pixels by all the output neurons of the layer. Each tile of 16
- * inputs of the activations and the weights is staged in workgroup memory, and each thread
- * accumulates 4 pixels by 8 neurons in registers, as neuron pairs updated with fused multiply-adds
- * in the order of the inputs: the arithmetic of the native accumulation.
+ * Converts the FP16 decoder weights (per layer, per output neuron, input pairs) to FP32, transposed
+ * to input-major rows of the output neurons, as the decoder stages them.
  */
-export const computeGsplatNhtDenseSource = /* wgsl */`
-${nhtHalfSource}
-// width, rows of the band, unused, unused
-uniform nhtDense: vec4u;
-
-var<storage, read> source: array<u32>;
+export const computeGsplatNhtWeightsSource = /* wgsl */`
 var<storage, read> weights: array<u32>;
-var<storage, read_write> dest: array<u32>;
+var<storage, read_write> weightsF32: array<f32>;
 
-const IN_WORDS: u32 = {IN_WORDS}u;
-const OUT_WORDS: u32 = {OUT_WORDS}u;
-const WEIGHT_OFFSET: u32 = {WEIGHT_OFFSET}u;
-const FINAL_LAYER: u32 = {FINAL_LAYER}u;
-const OUTPUTS: u32 = OUT_WORDS * 2u;
-const GROUPS: u32 = OUTPUTS / 8u;
-const THREADS: u32 = 16u * GROUPS;
+// per layer: inputs, outputs, offset of the FP16 weights in words, offset of the FP32 weights
+const LAYERS = array<vec4u, 4>(vec4u(48u, 128u, 0u, 0u), vec4u(128u, 128u, 3072u, 6144u), vec4u(128u, 128u, 11264u, 22528u), vec4u(128u, 16u, 19456u, 38912u));
 
-// per input of the tile: the activations of the 64 pixels, the weights of the neurons. Scalar arrays,
-// so each thread stores only its own words (a component store into a shared vector is not atomic
-// with respect to other threads storing the other components)
-var<workgroup> activations: array<f32, 1024>;
-var<workgroup> weightTile: array<f32, 16u * OUTPUTS>;
-
-@compute @workgroup_size(THREADS)
-fn main(@builtin(workgroup_id) block: vec3u, @builtin(local_invocation_index) lane: u32) {
-    let pixelCount = uniform.nhtDense.x * uniform.nhtDense.y;
-    let firstPixel = (block.y * 65535u + block.x) * 64u;
-    let pg = lane % 16u;
-    let ng = lane / 16u;
-
-    // accumulators: for each of the thread's 4 pixels, its 8 neurons as 4 pairs, in the native shape
-    // of a neuron pair accumulated with fused multiply-adds of FP16 values
-    var acc: array<vec2f, 16>;
-
-    for (var k = 0u; k < IN_WORDS; k += 8u) {
-        // stage the activations: 64 pixels x 8 words
-        for (var e = lane; e < 512u; e += THREADS) {
-            let px = e / 8u;
-            let word = e % 8u;
-            let pixel = firstPixel + px;
-            var a = vec2f(0.0);
-            if (pixel < pixelCount) {
-                a = unpack2x16float(source[pixel * IN_WORDS + k + word]);
-            }
-            // input i = 2 * word (+1), pixel px: index i * 64 + px
-            activations[(2u * word) * 64u + px] = a.x;
-            activations[(2u * word + 1u) * 64u + px] = a.y;
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id: vec3u) {
+    var word = id.x;
+    for (var l = 0u; l < 4u; l++) {
+        let layer = LAYERS[l];
+        let words = layer.x * layer.y / 2u;
+        if (word < words) {
+            let neuron = word / (layer.x / 2u);
+            let input = (word % (layer.x / 2u)) * 2u;
+            let w = unpack2x16float(weights[layer.z + word]);
+            weightsF32[layer.w + input * layer.y + neuron] = w.x;
+            weightsF32[layer.w + (input + 1u) * layer.y + neuron] = w.y;
+            return;
         }
-        // stage the weights: OUTPUTS neurons x 8 words
-        for (var e = lane; e < OUTPUTS * 8u; e += THREADS) {
-            let neuron = e / 8u;
-            let word = e % 8u;
-            let w = unpack2x16float(weights[WEIGHT_OFFSET + neuron * IN_WORDS + k + word]);
-            weightTile[(2u * word) * OUTPUTS + neuron] = w.x;
-            weightTile[(2u * word + 1u) * OUTPUTS + neuron] = w.y;
-        }
-        workgroupBarrier();
-
-        for (var i = 0u; i < 16u; i++) {
-            let ab = i * 64u + pg * 4u;
-            let wb = i * OUTPUTS + ng * 8u;
-            for (var m = 0u; m < 4u; m++) {
-                let w = vec2f(weightTile[wb + 2u * m], weightTile[wb + 2u * m + 1u]);
-                for (var p = 0u; p < 4u; p++) {
-                    acc[p * 4u + m] = fma(vec2f(activations[ab + p]), w, acc[p * 4u + m]);
-                }
-            }
-        }
-        // the native inference rounds its FP16 accumulator after each tile of 16 inputs
-        for (var n = 0u; n < 16u; n++) {
-            acc[n] = nhtRound16v(acc[n]);
-        }
-        workgroupBarrier();
-    }
-
-    for (var n = 0u; n < 16u; n++) {
-        if (FINAL_LAYER != 0u) {
-            let exp16 = nhtRound16v(exp(-acc[n]));
-            acc[n] = nhtRound16v(vec2f(1.0) / nhtRound16v(vec2f(1.0) + exp16));
-        } else {
-            acc[n] = max(acc[n], vec2f(0.0));
-        }
-    }
-    for (var p = 0u; p < 4u; p++) {
-        let pixel = firstPixel + pg * 4u + p;
-        if (pixel < pixelCount) {
-            let base = pixel * OUT_WORDS + ng * 4u;
-            dest[base] = pack2x16float(acc[p * 4u]);
-            dest[base + 1u] = pack2x16float(acc[p * 4u + 1u]);
-            dest[base + 2u] = pack2x16float(acc[p * 4u + 2u]);
-            dest[base + 3u] = pack2x16float(acc[p * 4u + 3u]);
-        }
+        word -= words;
     }
 }
 `;
 
 /**
- * Encodes the decoded linear color of a band of pixels to sRGB.
+ * The decoder and the sRGB encoding of a band of pixels, fused: the activations of a tile of 64
+ * pixels stay in workgroup memory through the four fully connected layers, with FP16 inputs and
+ * weights, an FP32 accumulator rounded to FP16 after each tile of 16 inputs (as the native tensor
+ * core inference does), ReLU on the hidden layers and a sigmoid on the output.
+ *
+ * Each thread of a hidden layer accumulates 4 pixels by 8 neurons in registers, with fused
+ * multiply-adds in the order of the inputs: the arithmetic of the native accumulation.
  */
-export const computeGsplatNhtColorSource = /* wgsl */`
-// width, rows of the band, first pixel row of the band, unused
+export const computeGsplatNhtDecodeSource = /* wgsl */`
+${nhtHalfSource}
+// width, rows of the band, first pixel row of the band, zero (see nhtRound16v4)
 uniform nhtDense: vec4u;
 
-var<storage, read> decoded: array<u32>;
+var<storage, read> features: array<u32>;
+var<storage, read> weightsF32: array<vec4f>;
 var nhtColor: texture_storage_2d<rgba8unorm, write>;
+
+// activations, input-major: 4 consecutive pixels of an input per vector (128 inputs x 64 pixels)
+var<workgroup> activations: array<vec4f, 2048>;
+// the weights of a tile of 16 inputs, input-major: 4 consecutive neurons per vector
+var<workgroup> weightTile: array<vec4f, 512>;
 
 fn srgb(value: vec3f) -> vec3f {
     let c = clamp(value, vec3f(0.0), vec3f(1.0));
     return select(1.055 * pow(c, vec3f(1.0 / 2.4)) - 0.055, 12.92 * c, c <= vec3f(0.0031308));
 }
 
-@compute @workgroup_size(8, 8)
-fn main(@builtin(global_invocation_id) thread: vec3u) {
-    if (thread.x >= uniform.nhtDense.x || thread.y >= uniform.nhtDense.y) { return; }
-    let index = (thread.y * uniform.nhtDense.x + thread.x) * 8u;
-    let rgb = vec3f(unpack2x16float(decoded[index]), unpack2x16float(decoded[index + 1u]).x);
-    textureStore(nhtColor, vec2u(thread.x, thread.y + uniform.nhtDense.z), vec4f(srgb(rgb), 1.0));
+// a hidden layer of 128 neurons over the activations, in place; offset of its weights in vectors
+fn hiddenLayer(inputs: u32, offset: u32, lane: u32, zero: u32) {
+    let pg = lane % 16u;
+    let ng = lane / 16u;
+    // for each of the thread's 4 pixels, its 8 neurons as two vectors
+    var acc: array<vec4f, 8>;
+    for (var k = 0u; k < inputs; k += 16u) {
+        for (var e = lane; e < 512u; e += 256u) {
+            weightTile[e] = weightsF32[offset + k * 32u + e];
+        }
+        workgroupBarrier();
+        for (var i = 0u; i < 16u; i++) {
+            let a = activations[(k + i) * 16u + pg];
+            let w0 = weightTile[i * 32u + ng * 2u];
+            let w1 = weightTile[i * 32u + ng * 2u + 1u];
+            acc[0] = fma(vec4f(a.x), w0, acc[0]);
+            acc[1] = fma(vec4f(a.x), w1, acc[1]);
+            acc[2] = fma(vec4f(a.y), w0, acc[2]);
+            acc[3] = fma(vec4f(a.y), w1, acc[3]);
+            acc[4] = fma(vec4f(a.z), w0, acc[4]);
+            acc[5] = fma(vec4f(a.z), w1, acc[5]);
+            acc[6] = fma(vec4f(a.w), w0, acc[6]);
+            acc[7] = fma(vec4f(a.w), w1, acc[7]);
+        }
+        // the native inference rounds its FP16 accumulator after each tile of 16 inputs
+        for (var n = 0u; n < 8u; n++) {
+            acc[n] = nhtRound16v4(acc[n], zero);
+        }
+        workgroupBarrier();
+    }
+    // ReLU, written in place once all the threads have read the inputs
+    for (var n = 0u; n < 8u; n++) {
+        acc[n] = max(acc[n], vec4f(0.0));
+    }
+    for (var h = 0u; h < 2u; h++) {
+        for (var c = 0u; c < 4u; c++) {
+            activations[(ng * 8u + h * 4u + c) * 16u + pg] = vec4f(acc[h][c], acc[2u + h][c], acc[4u + h][c], acc[6u + h][c]);
+        }
+    }
+    workgroupBarrier();
+}
+
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) block: vec3u, @builtin(local_invocation_index) lane: u32) {
+    let pixelCount = uniform.nhtDense.x * uniform.nhtDense.y;
+    let firstPixel = (block.y * 65535u + block.x) * 64u;
+
+    // stage the 48 input features: per job, 4 consecutive pixels of one word (two inputs)
+    for (var e = lane; e < 384u; e += 256u) {
+        let quad = e % 16u;
+        let word = e / 16u;
+        var lo = vec4f(0.0);
+        var hi = vec4f(0.0);
+        for (var p = 0u; p < 4u; p++) {
+            let pixel = firstPixel + quad * 4u + p;
+            if (pixel < pixelCount) {
+                let v = unpack2x16float(features[pixel * 24u + word]);
+                lo[p] = v.x;
+                hi[p] = v.y;
+            }
+        }
+        activations[(2u * word) * 16u + quad] = lo;
+        activations[(2u * word + 1u) * 16u + quad] = hi;
+    }
+    workgroupBarrier();
+
+    let zero = uniform.nhtDense.w;
+    hiddenLayer(48u, 0u, lane, zero);
+    hiddenLayer(128u, 1536u, lane, zero);
+    hiddenLayer(128u, 5632u, lane, zero);
+
+    // output layer: the 3 color neurons (of 16) of a pixel per thread
+    if (lane < 64u) {
+        var acc = vec4f(0.0);
+        for (var k = 0u; k < 128u; k += 16u) {
+            for (var i = 0u; i < 16u; i++) {
+                let a = activations[(k + i) * 16u + lane / 4u][lane % 4u];
+                acc = fma(vec4f(a), weightsF32[9728u + (k + i) * 4u], acc);
+            }
+            acc = nhtRound16v4(acc, zero);
+        }
+        let exp16 = nhtRound16v4(exp(-acc), zero);
+        let rgb = nhtRound16v4(vec4f(1.0) / nhtRound16v4(vec4f(1.0) + exp16, zero), zero).xyz;
+        let pixel = firstPixel + lane;
+        if (pixel < pixelCount) {
+            let x = pixel % uniform.nhtDense.x;
+            let y = pixel / uniform.nhtDense.x + uniform.nhtDense.z;
+            textureStore(nhtColor, vec2u(x, y), vec4f(srgb(rgb), 1.0));
+        }
+    }
 }
 `;

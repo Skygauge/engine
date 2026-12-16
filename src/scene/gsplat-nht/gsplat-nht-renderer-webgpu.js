@@ -13,7 +13,7 @@ import { PrefixSumKernel } from '../graphics/prefix-sum-kernel.js';
 import {
     computeGsplatNhtProjectSource, computeGsplatNhtCountSource, computeGsplatNhtEmitSource,
     computeGsplatNhtArgsSource, computeGsplatNhtClearSource, computeGsplatNhtRangesSource,
-    computeGsplatNhtRasterSource, computeGsplatNhtDenseSource, computeGsplatNhtColorSource
+    computeGsplatNhtRasterSource, computeGsplatNhtWeightsSource, computeGsplatNhtDecodeSource
 } from '../shader-lib/wgsl/chunks/gsplat-nht/compute-gsplat-nht.js';
 
 /**
@@ -24,12 +24,14 @@ import {
 
 const TILE = 16;
 
-// Decoder layers: input words, output words, offset of the weights in words, final layer. A word
-// holds two FP16 values.
-const DENSE_LAYERS = [[24, 64, 0, 0], [64, 64, 3072, 0], [64, 64, 11264, 0], [64, 8, 19456, 1]];
-
-// Upper bound of the bytes of a decoder stage buffer, which bounds the rows of a band.
+// Upper bound of the bytes of a feature buffer, which bounds the rows of a band.
 const STAGE_BYTES = 64 * 1024 * 1024;
+
+// Bytes of the features of a pixel: 48 FP16 values.
+const FEATURE_BYTES = 96;
+
+// FP16 decoder weights (words) and their FP32 copy (values).
+const WEIGHT_WORDS = 20480;
 
 /**
  * Renders a native NHT resource for a view using the WebGPU compute pipeline: projection and
@@ -108,11 +110,8 @@ class GSplatNhtRendererWebgpu {
             clear: shader('NhtClear', computeGsplatNhtClearSource),
             ranges: shader('NhtRanges', computeGsplatNhtRangesSource),
             raster: shader('NhtRaster', computeGsplatNhtRasterSource),
-            dense: DENSE_LAYERS.map(([inWords, outWords, offset, final], i) => shader(`NhtDense${i}`, computeGsplatNhtDenseSource, new Map([
-                ['{IN_WORDS}', String(inWords)], ['{OUT_WORDS}', String(outWords)],
-                ['{WEIGHT_OFFSET}', String(offset)], ['{FINAL_LAYER}', String(final)]
-            ]))),
-            color: shader('NhtColor', computeGsplatNhtColorSource)
+            weights: shader('NhtWeights', computeGsplatNhtWeightsSource),
+            decode: shader('NhtDecode', computeGsplatNhtDecodeSource)
         };
 
         this._project = new Compute(device, this._shaders.project, 'NhtProject');
@@ -122,7 +121,12 @@ class GSplatNhtRendererWebgpu {
         this._clear = new Compute(device, this._shaders.clear, 'NhtClear');
         this._ranges = new Compute(device, this._shaders.ranges, 'NhtRanges');
 
-        /** @type {Array<{raster: Compute, dense: Compute[], color: Compute, band: Uint32Array, dims: Uint32Array}>} */
+        // the decoder weights in FP32, converted once on the first frame
+        this.weightsF32 = new StorageBuffer(device, WEIGHT_WORDS * 8);
+        this._weights = new Compute(device, this._shaders.weights, 'NhtWeights');
+        this._weightsReady = false;
+
+        /** @type {Array<{raster: Compute, decode: Compute, band: Uint32Array, dims: Uint32Array}>} */
         this._bands = [];
 
         // per-splat buffers
@@ -157,17 +161,16 @@ class GSplatNhtRendererWebgpu {
     destroy() {
         this._destroyed = true;
         const destroyCompute = c => c?.destroy();
-        [this._project, this._count, this._emit, this._args, this._clear, this._ranges].forEach(destroyCompute);
+        [this._project, this._count, this._emit, this._args, this._clear, this._ranges, this._weights].forEach(destroyCompute);
         for (const band of this._bands) {
             band.raster.destroy();
-            band.dense.forEach(destroyCompute);
-            band.color.destroy();
+            band.decode.destroy();
         }
         this._bands.length = 0;
         const s = this._shaders;
-        [s.project, s.count, s.emit, s.args, s.clear, s.ranges, s.raster, s.color, ...s.dense].forEach(sh => sh.destroy());
+        [s.project, s.count, s.emit, s.args, s.clear, s.ranges, s.raster, s.weights, s.decode].forEach(sh => sh.destroy());
         [this.sortKeys, this.tileRects, this.tileCounts, this.statsBuffer, this.pairCount, this.pairKeys, this.pairIds,
-            this.tileRanges, this.stage0, this.stage1].forEach(b => b?.destroy());
+            this.tileRanges, this.stage0, this.stage1, this.weightsF32].forEach(b => b?.destroy());
         this.colorTexture?.destroy();
         this.auxTexture?.destroy();
         this.depthSort.destroy();
@@ -223,29 +226,28 @@ class GSplatNhtRendererWebgpu {
         this.tileRanges?.destroy();
         this.tileRanges = new StorageBuffer(device, tilesX * tilesY * 8, BUFFERUSAGE_COPY_DST);
 
-        // band rows: a multiple of the tile size, bounded by the stage buffer size and the workgroup
-        // count of a decoder dispatch
-        const maxWorkgroups = device.limits.maxComputeWorkgroupsPerDimension || 65535;
+        // band rows: a multiple of the tile size, bounded by the feature buffer size. Two feature
+        // buffers alternate between the bands, so the raster of a band can overlap the decoder of
+        // the previous one
         const maxBinding = device.limits.maxStorageBufferBindingSize || 128 * 1024 * 1024;
         const stageBytes = Math.min(STAGE_BYTES, maxBinding);
-        let rows = Math.min(Math.floor(stageBytes / (width * 256)), Math.floor(maxWorkgroups * 8 / width));
+        let rows = Math.floor(stageBytes / (width * FEATURE_BYTES));
         rows = Math.max(TILE, Math.floor(rows / TILE) * TILE);
         this.bandRows = Math.min(rows, tilesY * TILE);
         this.stage0?.destroy();
         this.stage1?.destroy();
-        this.stage0 = new StorageBuffer(device, width * this.bandRows * 256);
-        this.stage1 = new StorageBuffer(device, width * this.bandRows * 256);
+        this.stage0 = new StorageBuffer(device, width * this.bandRows * FEATURE_BYTES);
+        this.stage1 = this.bandRows < height ? new StorageBuffer(device, width * this.bandRows * FEATURE_BYTES) : null;
         for (const band of this._bands) {
             band.raster.destroy();
-            band.dense.forEach(c => c.destroy());
-            band.color.destroy();
+            band.decode.destroy();
         }
         this._bands.length = 0;
     }
 
     /**
      * @param {number} index - Band index.
-     * @returns {{raster: Compute, dense: Compute[], color: Compute, band: Uint32Array, dims: Uint32Array}} The band computes.
+     * @returns {{raster: Compute, decode: Compute, band: Uint32Array, dims: Uint32Array}} The band computes.
      * @private
      */
     _getBand(index) {
@@ -254,8 +256,7 @@ class GSplatNhtRendererWebgpu {
             const device = this.device;
             band = {
                 raster: new Compute(device, this._shaders.raster, `NhtRaster${index}`),
-                dense: this._shaders.dense.map((s, i) => new Compute(device, s, `NhtDense${index}.${i}`)),
-                color: new Compute(device, this._shaders.color, `NhtColor${index}`),
+                decode: new Compute(device, this._shaders.decode, `NhtDecode${index}`),
                 band: new Uint32Array(4),
                 dims: new Uint32Array(4)
             };
@@ -378,11 +379,19 @@ class GSplatNhtRendererWebgpu {
         ranges.setupIndirectDispatch(rangeSlot);
         device.computeDispatch([ranges], 'NhtRanges');
 
-        // 8. per band: tiled raster of the features, decoder, color
+        // 8. per band: tiled raster of the features, then the decoder and the color encoding
+        if (!this._weightsReady) {
+            const weights = this._weights;
+            weights.setParameter('weights', resource.weightsBuffer);
+            weights.setParameter('weightsF32', this.weightsF32);
+            weights.setupDispatch(WEIGHT_WORDS / 64, 1, 1);
+            device.computeDispatch([weights], 'NhtWeights');
+            this._weightsReady = true;
+        }
         const rows = this.bandRows;
         const bandCount = Math.ceil(height / rows);
-        const decode = [];
         for (let b = 0; b < bandCount; b++) {
+            const features = b % 2 === 0 ? this.stage0 : this.stage1;
             const band = this._getBand(b);
             const y = b * rows;
             const bandRows = Math.min(rows, height - y);
@@ -392,6 +401,7 @@ class GSplatNhtRendererWebgpu {
             band.dims[0] = width;
             band.dims[1] = bandRows;
             band.dims[2] = y;
+            band.dims[3] = 0;
 
             const raster = band.raster;
             setCamera(raster);
@@ -400,7 +410,7 @@ class GSplatNhtRendererWebgpu {
             raster.setParameter('phase', resource.phaseBuffer);
             raster.setParameter('tileRanges', this.tileRanges);
             raster.setParameter('tileIds', sortedPairIds);
-            raster.setParameter('features', this.stage0);
+            raster.setParameter('features', features);
             raster.setParameter('nhtAux', this.auxTexture);
             raster.setupDispatch(tilesX, Math.ceil(bandRows / TILE), 1);
             device.computeDispatch([raster], 'NhtRaster');
@@ -408,24 +418,13 @@ class GSplatNhtRendererWebgpu {
             const pixelTiles = Math.ceil(width * bandRows / 64);
             const tilesXGroups = Math.min(pixelTiles, 65535);
             const tilesYGroups = Math.ceil(pixelTiles / 65535);
-            band.dense.forEach((dense, i) => {
-                const even = i % 2 === 0;
-                dense.setParameter('nhtDense', band.dims);
-                dense.setParameter('source', even ? this.stage0 : this.stage1);
-                dense.setParameter('weights', resource.weightsBuffer);
-                dense.setParameter('dest', even ? this.stage1 : this.stage0);
-                dense.setupDispatch(tilesXGroups, tilesYGroups, 1);
-                decode.push(dense);
-            });
-
-            const color = band.color;
-            color.setParameter('nhtDense', band.dims);
-            color.setParameter('decoded', this.stage0);
-            color.setParameter('nhtColor', this.colorTexture);
-            color.setupDispatch(Math.ceil(width / 8), Math.ceil(bandRows / 8), 1);
-            decode.push(color);
-            device.computeDispatch(decode, 'NhtDecode');
-            decode.length = 0;
+            const decode = band.decode;
+            decode.setParameter('nhtDense', band.dims);
+            decode.setParameter('features', features);
+            decode.setParameter('weightsF32', this.weightsF32);
+            decode.setParameter('nhtColor', this.colorTexture);
+            decode.setupDispatch(tilesXGroups, tilesYGroups, 1);
+            device.computeDispatch([decode], 'NhtDecode');
         }
 
         this._frame++;
