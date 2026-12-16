@@ -409,6 +409,11 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_id) lid: vec
  * A fully connected decoder layer over the latent features of a band of pixels, with FP16 inputs
  * and weights, an FP32 accumulator rounded to FP16 after each tile of 16 inputs (as the native
  * tensor core inference does), and ReLU, or a sigmoid on the final layer.
+ *
+ * A workgroup computes a tile of 64 pixels by all the output neurons of the layer. Each tile of 16
+ * inputs of the activations and the weights is staged in workgroup memory, and each thread
+ * accumulates 4 pixels by 8 neurons in registers. Every accumulator adds its inputs in their order
+ * with fused multiply-adds, so the result matches the native accumulation.
  */
 export const computeGsplatNhtDenseSource = /* wgsl */`
 // width, rows of the band, unused, unused
@@ -422,44 +427,93 @@ const IN_WORDS: u32 = {IN_WORDS}u;
 const OUT_WORDS: u32 = {OUT_WORDS}u;
 const WEIGHT_OFFSET: u32 = {WEIGHT_OFFSET}u;
 const FINAL_LAYER: u32 = {FINAL_LAYER}u;
-var<workgroup> activationTile: array<vec2f, 64>;
-var<workgroup> weightTile: array<vec2f, 128>;
+const OUTPUTS: u32 = OUT_WORDS * 2u;
+const GROUPS: u32 = OUTPUTS / 8u;
+const THREADS: u32 = 16u * GROUPS;
 
-@compute @workgroup_size(8, 8)
-fn main(@builtin(workgroup_id) block: vec3u, @builtin(local_invocation_id) lane: vec3u) {
-    let pixel = block.y * 8u + lane.y;
-    let valid = pixel < uniform.nhtDense.x * uniform.nhtDense.y;
-    let neuron = block.x * 16u + lane.y;
-    let index = lane.y * 8u + lane.x;
-    var h = vec2f(0.0);
+// per input of the tile: the activations of the 64 pixels (as 16 vec4), the weights of the neurons
+var<workgroup> activations: array<vec4f, 256>;
+var<workgroup> weightTile: array<vec4f, 16u * OUTPUTS / 4u>;
+
+fn round16(v: vec4f) -> vec4f {
+    return vec4f(unpack2x16float(pack2x16float(v.xy)), unpack2x16float(pack2x16float(v.zw)));
+}
+
+@compute @workgroup_size(THREADS)
+fn main(@builtin(workgroup_id) block: vec3u, @builtin(local_invocation_index) lane: u32) {
+    let pixelCount = uniform.nhtDense.x * uniform.nhtDense.y;
+    let firstPixel = (block.y * 65535u + block.x) * 64u;
+    let pg = lane % 16u;
+    let ng = lane / 16u;
+
+    // accumulators: neuron n of the thread's 8, for its 4 pixels
+    var acc: array<vec4f, 8>;
+
     for (var k = 0u; k < IN_WORDS; k += 8u) {
-        if (valid) {
-            activationTile[index] = unpack2x16float(source[pixel * IN_WORDS + k + lane.x]);
-        } else {
-            activationTile[index] = vec2f(0.0);
+        // stage the activations: 64 pixels x 8 words
+        for (var e = lane; e < 512u; e += THREADS) {
+            let px = e / 8u;
+            let word = e % 8u;
+            let pixel = firstPixel + px;
+            var a = vec2f(0.0);
+            if (pixel < pixelCount) {
+                a = unpack2x16float(source[pixel * IN_WORDS + k + word]);
+            }
+            // input i = 2 * word (+1), pixel px: vec4 index i * 16 + px / 4, component px % 4
+            let slot = px / 4u;
+            let comp = px % 4u;
+            activations[(2u * word) * 16u + slot][comp] = a.x;
+            activations[(2u * word + 1u) * 16u + slot][comp] = a.y;
         }
-        let entry = WEIGHT_OFFSET + neuron * IN_WORDS + k + lane.x;
-        weightTile[index] = unpack2x16float(weights[entry]);
-        weightTile[64u + index] = unpack2x16float(weights[entry + 8u * IN_WORDS]);
+        // stage the weights: OUTPUTS neurons x 8 words
+        for (var e = lane; e < OUTPUTS * 8u; e += THREADS) {
+            let neuron = e / 8u;
+            let word = e % 8u;
+            let w = unpack2x16float(weights[WEIGHT_OFFSET + neuron * IN_WORDS + k + word]);
+            let slot = neuron / 4u;
+            let comp = neuron % 4u;
+            weightTile[(2u * word) * (OUTPUTS / 4u) + slot][comp] = w.x;
+            weightTile[(2u * word + 1u) * (OUTPUTS / 4u) + slot][comp] = w.y;
+        }
         workgroupBarrier();
-        for (var j = 0u; j < 8u; j++) {
-            let a = activationTile[lane.y * 8u + j];
-            let w0 = weightTile[(2u * lane.x) * 8u + j];
-            let w1 = weightTile[(2u * lane.x + 1u) * 8u + j];
-            h = fma(vec2f(a.x), vec2f(w0.x, w1.x), h);
-            h = fma(vec2f(a.y), vec2f(w0.y, w1.y), h);
+
+        for (var i = 0u; i < 16u; i++) {
+            let a = activations[i * 16u + pg];
+            let w0 = weightTile[i * (OUTPUTS / 4u) + ng * 2u];
+            let w1 = weightTile[i * (OUTPUTS / 4u) + ng * 2u + 1u];
+            acc[0] = fma(a, vec4f(w0.x), acc[0]);
+            acc[1] = fma(a, vec4f(w0.y), acc[1]);
+            acc[2] = fma(a, vec4f(w0.z), acc[2]);
+            acc[3] = fma(a, vec4f(w0.w), acc[3]);
+            acc[4] = fma(a, vec4f(w1.x), acc[4]);
+            acc[5] = fma(a, vec4f(w1.y), acc[5]);
+            acc[6] = fma(a, vec4f(w1.z), acc[6]);
+            acc[7] = fma(a, vec4f(w1.w), acc[7]);
         }
-        h = unpack2x16float(pack2x16float(h));
+        // the native inference rounds its FP16 accumulator after each tile of 16 inputs
+        for (var n = 0u; n < 8u; n++) {
+            acc[n] = round16(acc[n]);
+        }
         workgroupBarrier();
     }
-    if (valid) {
+
+    for (var n = 0u; n < 8u; n++) {
         if (FINAL_LAYER != 0u) {
-            let exp16 = unpack2x16float(pack2x16float(exp(-h)));
-            h = vec2f(1.0) / unpack2x16float(pack2x16float(vec2f(1.0) + exp16));
+            let exp16 = round16(exp(-acc[n]));
+            acc[n] = vec4f(1.0) / round16(vec4f(1.0) + exp16);
         } else {
-            h = max(h, vec2f(0.0));
+            acc[n] = max(acc[n], vec4f(0.0));
         }
-        dest[pixel * OUT_WORDS + block.x * 8u + lane.x] = pack2x16float(h);
+    }
+    for (var p = 0u; p < 4u; p++) {
+        let pixel = firstPixel + pg * 4u + p;
+        if (pixel < pixelCount) {
+            let base = pixel * OUT_WORDS + ng * 4u;
+            dest[base] = pack2x16float(vec2f(acc[0][p], acc[1][p]));
+            dest[base + 1u] = pack2x16float(vec2f(acc[2][p], acc[3][p]));
+            dest[base + 2u] = pack2x16float(vec2f(acc[4][p], acc[5][p]));
+            dest[base + 3u] = pack2x16float(vec2f(acc[6][p], acc[7][p]));
+        }
     }
 }
 `;

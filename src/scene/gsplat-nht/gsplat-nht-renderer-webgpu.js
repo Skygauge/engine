@@ -377,7 +377,7 @@ class GSplatNhtRendererWebgpu {
         // 8. per band: tiled raster of the features, decoder, color
         const rows = this.bandRows;
         const bandCount = Math.ceil(height / rows);
-        const computes = [];
+        const decode = [];
         for (let b = 0; b < bandCount; b++) {
             const band = this._getBand(b);
             const y = b * rows;
@@ -399,17 +399,19 @@ class GSplatNhtRendererWebgpu {
             raster.setParameter('features', this.stage0);
             raster.setParameter('nhtAux', this.auxTexture);
             raster.setupDispatch(tilesX, Math.ceil(bandRows / TILE), 1);
-            computes.push(raster);
+            device.computeDispatch([raster], 'NhtRaster');
 
-            const pixelGroups = Math.ceil(width * bandRows / 8);
+            const pixelTiles = Math.ceil(width * bandRows / 64);
+            const tilesXGroups = Math.min(pixelTiles, 65535);
+            const tilesYGroups = Math.ceil(pixelTiles / 65535);
             band.dense.forEach((dense, i) => {
                 const even = i % 2 === 0;
                 dense.setParameter('nhtDense', band.dims);
                 dense.setParameter('source', even ? this.stage0 : this.stage1);
                 dense.setParameter('weights', resource.weightsBuffer);
                 dense.setParameter('dest', even ? this.stage1 : this.stage0);
-                dense.setupDispatch(DENSE_LAYERS[i][1] / 8, pixelGroups, 1);
-                computes.push(dense);
+                dense.setupDispatch(tilesXGroups, tilesYGroups, 1);
+                decode.push(dense);
             });
 
             const color = band.color;
@@ -417,9 +419,10 @@ class GSplatNhtRendererWebgpu {
             color.setParameter('decoded', this.stage0);
             color.setParameter('nhtColor', this.colorTexture);
             color.setupDispatch(Math.ceil(width / 8), Math.ceil(bandRows / 8), 1);
-            computes.push(color);
+            decode.push(color);
+            device.computeDispatch(decode, 'NhtDecode');
+            decode.length = 0;
         }
-        device.computeDispatch(computes, 'NhtRasterDecode');
 
         this._frame++;
         this._readStats();
