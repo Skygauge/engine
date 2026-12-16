@@ -14,19 +14,14 @@ import sortIndirectArgsCS from '../common/comp/sort-indirect-args.js';
 // builtin is implementation defined, and drivers differ (NVIDIA 580 and 595 gave different decoder
 // output with it). Packing a value rounded here is exact on any implementation.
 //
-// Adding and subtracting 1.5 * 2^23 times the FP16 step of a magnitude rounds it to that step with
-// the rounding of the FP32 addition. The step is 2^-10 of the power of two of the value (capped, so
-// infinity stays infinite), and 2^-24 in the FP16 subnormal range. The subtracted constant is
-// combined with a zero only known at run time, as shader compilers otherwise fold the addition and
-// the subtraction away.
+// Rounds the FP32 mantissa to the 10 bits of FP16, to nearest even, with integer operations: exact
+// over the normal FP16 range. Below it (magnitudes under 2^-14) the result keeps 10 mantissa bits
+// instead of the fixed 2^-24 step of FP16 subnormals, within 2^-25, and beyond 65504 it stays finite
+// instead of overflowing to infinity.
 const nhtHalfSource = /* wgsl */`
-fn nhtRound16v4(v: vec4f, zero: u32) -> vec4f {
-    let bits = bitcast<vec4u>(v);
-    let magic = max(bitcast<vec4f>(min(bits & vec4u(0x7f800000u), vec4u(0x47800000u))) * 12288.0, vec4f(0.75));
-    var r = (abs(v) + magic) - bitcast<vec4f>(bitcast<vec4u>(magic) | vec4u(zero));
-    // beyond the largest FP16 value, overflow to infinity
-    r = select(r, bitcast<vec4f>(vec4u(0x7f800000u | zero)), r > vec4f(65504.0));
-    return bitcast<vec4f>(bitcast<vec4u>(r) | (bits & vec4u(0x80000000u)));
+fn nhtRound16v4(v: vec4f) -> vec4f {
+    let b = bitcast<vec4u>(v);
+    return bitcast<vec4f>((b + vec4u(0xfffu) + ((b >> vec4u(13u)) & vec4u(1u))) & vec4u(0xffffe000u));
 }
 `;
 
@@ -473,7 +468,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
  */
 export const computeGsplatNhtDecodeSource = /* wgsl */`
 ${nhtHalfSource}
-// width, rows of the band, first pixel row of the band, zero (see nhtRound16v4)
+// width, rows of the band, first pixel row of the band, unused
 uniform nhtDense: vec4u;
 
 var<storage, read> features: array<u32>;
@@ -497,7 +492,7 @@ fn srgb(value: vec3f) -> vec3f {
 }
 
 // a hidden layer of 128 neurons over the activations, in place; offset of its weights in vectors
-fn hiddenLayer(inputs: u32, offset: u32, lane: u32, zero: u32) {
+fn hiddenLayer(inputs: u32, offset: u32, lane: u32) {
     let pg = lane % TILE_VECTORS;
     let ng = lane / TILE_VECTORS;
     // for each of the thread's 4 pixels, its 8 neurons as two vectors
@@ -526,7 +521,7 @@ fn hiddenLayer(inputs: u32, offset: u32, lane: u32, zero: u32) {
         }
         // the native inference rounds its FP16 accumulator after each tile of 16 inputs
         for (var n = 0u; n < 8u; n++) {
-            acc[n] = nhtRound16v4(acc[n], zero);
+            acc[n] = nhtRound16v4(acc[n]);
         }
         workgroupBarrier();
     }
@@ -566,10 +561,9 @@ fn main(@builtin(workgroup_id) block: vec3u, @builtin(local_invocation_index) la
     }
     workgroupBarrier();
 
-    let zero = uniform.nhtDense.w;
-    hiddenLayer(48u, 0u, lane, zero);
-    hiddenLayer(128u, 1536u, lane, zero);
-    hiddenLayer(128u, 5632u, lane, zero);
+    hiddenLayer(48u, 0u, lane);
+    hiddenLayer(128u, 1536u, lane);
+    hiddenLayer(128u, 5632u, lane);
 
     // output layer: the 3 color neurons (of 16) of a pixel per thread
     for (var px = lane; px < TILE_PX; px += THREADS) {
@@ -579,10 +573,10 @@ fn main(@builtin(workgroup_id) block: vec3u, @builtin(local_invocation_index) la
                 let a = activations[(k + i) * TILE_VECTORS + px / 4u][px % 4u];
                 acc = fma(vec4f(a), weightsF32[9728u + (k + i) * 4u], acc);
             }
-            acc = nhtRound16v4(acc, zero);
+            acc = nhtRound16v4(acc);
         }
-        let exp16 = nhtRound16v4(exp(-acc), zero);
-        let rgb = nhtRound16v4(vec4f(1.0) / nhtRound16v4(vec4f(1.0) + exp16, zero), zero).xyz;
+        let exp16 = nhtRound16v4(exp(-acc));
+        let rgb = nhtRound16v4(vec4f(1.0) / nhtRound16v4(vec4f(1.0) + exp16)).xyz;
         let pixel = firstPixel + px;
         if (pixel < pixelCount) {
             let x = pixel % uniform.nhtDense.x;
