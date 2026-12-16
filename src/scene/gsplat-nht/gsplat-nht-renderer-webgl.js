@@ -50,6 +50,14 @@ class GSplatNhtRendererWebgl {
 
     height = 0;
 
+    /**
+     * Whether views smaller than their target can be rendered: no, the WebGL 2 renderer renders at
+     * full resolution.
+     *
+     * @type {boolean}
+     */
+    supportsScaledView = false;
+
     bandRows = 0;
 
     /** @type {{visible: number, pairs: number, binMs: number, frame: number}} */

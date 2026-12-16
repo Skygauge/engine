@@ -61,11 +61,33 @@ class GSplatNhtRendererWebgpu {
      */
     stats = { visible: 0, pairs: 0, capacity: 0, frame: 0 };
 
-    /** @type {number} */
+    /**
+     * Width of the last rendered view in pixels. It may be smaller than the textures, which are
+     * sized for the target: a scaled view is rendered into their top left corner.
+     *
+     * @type {number}
+     */
     width = 0;
 
-    /** @type {number} */
+    /**
+     * Height of the last rendered view in pixels.
+     *
+     * @type {number}
+     */
     height = 0;
+
+    /**
+     * Whether views smaller than their target can be rendered (see {@link GSplatNhtView}).
+     *
+     * @type {boolean}
+     */
+    supportsScaledView = true;
+
+    /** @type {number} */
+    _targetWidth = 0;
+
+    /** @type {number} */
+    _targetHeight = 0;
 
     /** @type {number} */
     bandRows = 0;
@@ -204,15 +226,17 @@ class GSplatNhtRendererWebgpu {
     }
 
     /**
-     * @param {number} width - The view width in pixels.
-     * @param {number} height - The view height in pixels.
+     * Sizes the textures and buffers for a target, which a view up to its size renders into.
+     *
+     * @param {number} width - The target width in pixels.
+     * @param {number} height - The target height in pixels.
      * @private
      */
     _ensureSize(width, height) {
-        if (width === this.width && height === this.height) return;
+        if (width === this._targetWidth && height === this._targetHeight) return;
         const device = this.device;
-        this.width = width;
-        this.height = height;
+        this._targetWidth = width;
+        this._targetHeight = height;
         const tilesX = Math.ceil(width / TILE);
         const tilesY = Math.ceil(height / TILE);
 
@@ -283,7 +307,9 @@ class GSplatNhtRendererWebgpu {
         const resource = this.resource;
         const count = resource.count;
         const { width, height } = view;
-        this._ensureSize(width, height);
+        this._ensureSize(Math.max(width, view.targetWidth ?? 0), Math.max(height, view.targetHeight ?? 0));
+        this.width = width;
+        this.height = height;
         this.needsRedraw = false;
 
         const tilesX = Math.ceil(width / TILE);

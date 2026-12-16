@@ -29,6 +29,9 @@ import { gsplatNhtCompositeVS as compositeVSWGSL, gsplatNhtCompositePS as compos
  * @property {number} height - Height in pixels.
  * @property {number} [minRadius] - Coarse level: splats with a smaller projected radius in pixels
  * are culled. 0 (default) renders full detail.
+ * @property {number} [targetWidth] - Width of the target the view is scaled down from, which the
+ * renderer sizes its textures for. Defaults to the width.
+ * @property {number} [targetHeight] - Height of the target. Defaults to the height.
  * @ignore
  */
 
@@ -85,6 +88,45 @@ class GSplatNhtInstance {
      * @type {number}
      */
     minRadius = 0;
+
+    /**
+     * The resolution scale of the views rendered while the camera moves, in (0, 1]. Once the
+     * camera stops, the next frame renders the view at full resolution. 1 (default) always
+     * renders at full resolution. Needs a renderer that supports scaled views (WebGPU); others
+     * render at full resolution.
+     *
+     * @type {number}
+     */
+    motionScale = 1;
+
+    /**
+     * The full resolution view of the previous frame, as numbers, which tells whether the camera
+     * moves.
+     *
+     * @type {Float64Array}
+     */
+    _prevViewData = new Float64Array(19);
+
+    /**
+     * Whether {@link _prevViewData} holds a view.
+     *
+     * @type {boolean}
+     */
+    _hasPrevView = false;
+
+    /**
+     * The scaled view of the current frame, as numbers.
+     *
+     * @type {Float64Array}
+     */
+    _scaledViewData = new Float64Array(19);
+
+    /**
+     * Target and rendered view sizes for the composite: target width, height, view width, height.
+     *
+     * @type {Float32Array}
+     */
+    _compositeSize = new Float32Array(4);
 
     /**
      * The view of the current frame, as numbers: eye, right, down, forward, optics, width, height,
@@ -234,16 +276,35 @@ class GSplatNhtInstance {
      * @returns {boolean} True if a new frame was rendered.
      */
     prepareView(camera, width, height) {
-        const data = this._computeViewData(camera, width, height, this._viewData);
+        const full = this._computeViewData(camera, width, height, this._viewData);
+        const renderer = this.renderer;
+
+        // while the camera moves, a scaled view
+        const prev = this._prevViewData;
+        let moving = false;
+        for (let i = 0; i < 19 && this._hasPrevView && !moving; i++) {
+            moving = full[i] !== prev[i];
+        }
+        prev.set(full);
+        this._hasPrevView = true;
+        let data = full;
+        const scale = this.motionScale;
+        if (moving && scale > 0 && scale < 1 && renderer.supportsScaledView) {
+            const scaledWidth = Math.max(1, Math.round(width * scale));
+            const scaledHeight = Math.max(1, Math.round(height * scale));
+            data = this._computeViewData(camera, scaledWidth, scaledHeight, this._scaledViewData);
+        }
+
         const last = this._lastViewData;
         let changed = !this.hasView;
         for (let i = 0; i < 19 && !changed; i++) {
             changed = data[i] !== last[i];
         }
-        const renderer = this.renderer;
         let rendered = false;
         if (changed || renderer.needsRedraw) {
             const view = viewFromData(data);
+            view.targetWidth = width;
+            view.targetHeight = height;
             if (renderer.render(view) !== false) {
                 last.set(data);
                 this.hasView = true;
@@ -253,8 +314,14 @@ class GSplatNhtInstance {
             }
         }
         if (renderer.colorTexture) {
+            const size = this._compositeSize;
+            size[0] = width;
+            size[1] = height;
+            size[2] = renderer.width;
+            size[3] = renderer.height;
             this.material.setParameter('nhtColorMap', renderer.colorTexture);
             this.material.setParameter('nhtAuxMap', renderer.auxTexture);
+            this.material.setParameter('nhtSize', size);
             this.meshInstance.visible = true;
         }
         if (rendered) this.onRendered?.(this);
