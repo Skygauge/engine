@@ -311,9 +311,9 @@ var<storage, read> tileIds: array<u32>;
 var<storage, read_write> features: array<u32>;
 var nhtAux: texture_storage_2d<rgba32float, write>;
 
-const BATCH: u32 = 128u;
-var<workgroup> batchGeometry: array<vec4f, 512>;
-var<workgroup> batchIds: array<u32, 128>;
+const BATCH: u32 = 64u;
+var<workgroup> batchGeometry: array<vec4f, BATCH * 4u>;
+var<workgroup> batchPhase: array<u32, BATCH * 24u>;
 var<workgroup> doneCount: atomic<u32>;
 var<workgroup> doneTotal: u32;
 
@@ -339,11 +339,17 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_id) lid: vec
         let entry = base + lane;
         if (lane < BATCH && entry < range.y) {
             let id = tileIds[entry];
-            batchIds[lane] = id;
             batchGeometry[lane * 4u] = geometry[id * 4u];
             batchGeometry[lane * 4u + 1u] = geometry[id * 4u + 1u];
             batchGeometry[lane * 4u + 2u] = geometry[id * 4u + 2u];
             batchGeometry[lane * 4u + 3u] = geometry[id * 4u + 3u];
+        }
+        // the harmonic phases of the batch, read by every pixel of the tile
+        for (var e = lane; e < BATCH * 24u; e += 256u) {
+            let slot = e / 24u;
+            if (base + slot < range.y) {
+                batchPhase[e] = phase[tileIds[base + slot] * 24u + e % 24u];
+            }
         }
         if (lane == 0u) {
             atomicStore(&doneCount, 0u);
@@ -384,12 +390,12 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_id) lid: vec
                 let y0 = -0.471404520791032 * p.y;
                 let z = -p.z / 3.0;
                 let bary = 0.25 * vec4f(1.0 + x + y0 + z, 1.0 - x + y0 + z, 1.0 + 0.942809041582063 * p.y + z, 1.0 + p.z);
-                let first = batchIds[k] * 24u;
+                let first = k * 24u;
                 for (var j = 0u; j < 6u; j++) {
-                    let angle = bary.x * unpack2x16float(phase[first + j])
-                        + bary.y * unpack2x16float(phase[first + j + 6u])
-                        + bary.z * unpack2x16float(phase[first + j + 12u])
-                        + bary.w * unpack2x16float(phase[first + j + 18u]);
+                    let angle = bary.x * unpack2x16float(batchPhase[first + j])
+                        + bary.y * unpack2x16float(batchPhase[first + j + 6u])
+                        + bary.z * unpack2x16float(batchPhase[first + j + 12u])
+                        + bary.w * unpack2x16float(batchPhase[first + j + 18u]);
                     latent[j * 2u] += weight * vec2f(sin(angle.x), cos(angle.x));
                     latent[j * 2u + 1u] += weight * vec2f(sin(angle.y), cos(angle.y));
                 }
@@ -478,6 +484,7 @@ var nhtColor: texture_storage_2d<rgba8unorm, write>;
 const TILE_PX: u32 = {TILE_PX}u;
 const TILE_VECTORS: u32 = TILE_PX / 4u;
 const THREADS: u32 = TILE_VECTORS * 16u;
+const PREFETCH: u32 = 512u / THREADS;
 
 // activations, input-major: 4 consecutive pixels of an input per vector (128 inputs)
 var<workgroup> activations: array<vec4f, 128u * TILE_VECTORS>;
@@ -495,11 +502,15 @@ fn hiddenLayer(inputs: u32, offset: u32, lane: u32, zero: u32) {
     let ng = lane / TILE_VECTORS;
     // for each of the thread's 4 pixels, its 8 neurons as two vectors
     var acc: array<vec4f, 8>;
+    // the next weight tile, prefetched into registers while the current one is used
+    var pending: array<vec4f, PREFETCH>;
+    for (var j = 0u; j < PREFETCH; j++) { pending[j] = weightsF32[offset + lane + j * THREADS]; }
     for (var k = 0u; k < inputs; k += 16u) {
-        for (var e = lane; e < 512u; e += THREADS) {
-            weightTile[e] = weightsF32[offset + k * 32u + e];
-        }
+        for (var j = 0u; j < PREFETCH; j++) { weightTile[lane + j * THREADS] = pending[j]; }
         workgroupBarrier();
+        if (k + 16u < inputs) {
+            for (var j = 0u; j < PREFETCH; j++) { pending[j] = weightsF32[offset + (k + 16u) * 32u + lane + j * THREADS]; }
+        }
         for (var i = 0u; i < 16u; i++) {
             let a = activations[(k + i) * TILE_VECTORS + pg];
             let w0 = weightTile[i * 32u + ng * 2u];
