@@ -9,6 +9,26 @@
 
 import sortIndirectArgsCS from '../common/comp/sort-indirect-args.js';
 
+// Rounds FP32 values to the nearest FP16 value (ties to even, subnormals kept, overflow to infinity),
+// as the native renderer rounds, using FP32 arithmetic. The rounding of the WGSL pack2x16float
+// builtin is implementation defined, and drivers differ (NVIDIA 580 and 595 gave different decoder
+// output with it). Packing a value rounded here is exact on any implementation.
+const nhtHalfSource = /* wgsl */`
+fn nhtRound16(x: f32) -> f32 {
+    if (abs(x) < 6.103515625e-5) {
+        // the subnormal range has a fixed step of 2^-24
+        return round(x * 16777216.0) * 5.9604644775390625e-8;
+    }
+    let b = bitcast<u32>(x);
+    let r = bitcast<f32>((b + 0xfffu + ((b >> 13u) & 1u)) & 0xffffe000u);
+    // beyond the largest FP16 value, overflow to infinity (computed at run time)
+    return select(r, x * 3.4e38, abs(r) > 65504.0);
+}
+fn nhtRound16v(v: vec2f) -> vec2f {
+    return vec2f(nhtRound16(v.x), nhtRound16(v.y));
+}
+`;
+
 // Shared camera uniforms. The camera is expressed in the model space of the splats.
 const cameraUniforms = /* wgsl */`
 uniform nhtEye: vec3f;
@@ -416,6 +436,7 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_id) lid: vec
  * in the order of the inputs: the arithmetic of the native accumulation.
  */
 export const computeGsplatNhtDenseSource = /* wgsl */`
+${nhtHalfSource}
 // width, rows of the band, unused, unused
 uniform nhtDense: vec4u;
 
@@ -484,15 +505,15 @@ fn main(@builtin(workgroup_id) block: vec3u, @builtin(local_invocation_index) la
         }
         // the native inference rounds its FP16 accumulator after each tile of 16 inputs
         for (var n = 0u; n < 16u; n++) {
-            acc[n] = unpack2x16float(pack2x16float(acc[n]));
+            acc[n] = nhtRound16v(acc[n]);
         }
         workgroupBarrier();
     }
 
     for (var n = 0u; n < 16u; n++) {
         if (FINAL_LAYER != 0u) {
-            let exp16 = unpack2x16float(pack2x16float(exp(-acc[n])));
-            acc[n] = vec2f(1.0) / unpack2x16float(pack2x16float(vec2f(1.0) + exp16));
+            let exp16 = nhtRound16v(exp(-acc[n]));
+            acc[n] = nhtRound16v(vec2f(1.0) / nhtRound16v(vec2f(1.0) + exp16));
         } else {
             acc[n] = max(acc[n], vec2f(0.0));
         }
