@@ -190,6 +190,15 @@ class GSplatNhtRendererWebgl {
         ];
     }
 
+    /**
+     * True when the last requested view was binned and drawn.
+     *
+     * @type {boolean}
+     */
+    get complete() {
+        return !this.needsRedraw && !this._inFlight && !this._queued && !!this._result;
+    }
+
     _onBinned(message) {
         if (!this._worker) return;
         const job = this._inFlight;

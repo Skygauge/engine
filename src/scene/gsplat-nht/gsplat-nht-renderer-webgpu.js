@@ -57,7 +57,7 @@ class GSplatNhtRendererWebgpu {
      *
      * @type {{visible: number, pairs: number, capacity: number, frame: number}}
      */
-    stats = { visible: 0, pairs: 0, capacity: 0, frame: -1 };
+    stats = { visible: 0, pairs: 0, capacity: 0, frame: 0 };
 
     /** @type {number} */
     width = 0;
@@ -76,6 +76,9 @@ class GSplatNhtRendererWebgpu {
 
     /** @type {number} */
     _frame = 0;
+
+    /** @type {boolean} */
+    _destroyed = false;
 
     /**
      * Set when the tile entry capacity was exceeded, requesting a new render at the grown capacity.
@@ -152,6 +155,7 @@ class GSplatNhtRendererWebgpu {
     }
 
     destroy() {
+        this._destroyed = true;
         const destroyCompute = c => c?.destroy();
         [this._project, this._count, this._emit, this._args, this._clear, this._ranges].forEach(destroyCompute);
         for (const band of this._bands) {
@@ -440,7 +444,7 @@ class GSplatNhtRendererWebgpu {
         const frame = this._frame;
         this.statsBuffer.read(0, 8).then((data) => {
             this._statsPending = false;
-            if (!this.statsBuffer) return;
+            if (this._destroyed) return;
             const words = new Uint32Array(data.buffer, data.byteOffset, 2);
             this.stats.visible = words[0];
             this.stats.pairs = words[1];
@@ -451,8 +455,21 @@ class GSplatNhtRendererWebgpu {
                 while (capacity < words[1]) capacity *= 2;
                 this._ensurePairCapacity(capacity);
                 this.needsRedraw = true;
+            } else if (frame !== this._frame) {
+                // a newer frame rendered while reading: read its counters
+                this._readStats();
             }
         });
+    }
+
+    /**
+     * True when the counters of the last rendered frame were read back and its tile entries fit
+     * the capacity, so the frame is complete.
+     *
+     * @type {boolean}
+     */
+    get complete() {
+        return !this.needsRedraw && this.stats.frame === this._frame;
     }
 }
 

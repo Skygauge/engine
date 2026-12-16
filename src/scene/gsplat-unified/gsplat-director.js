@@ -501,7 +501,7 @@ class GSplatDirector {
         const height = Math.max(1, Math.round((target ? target.height : device.height) * rect.w));
         instance.prepareView(camera, width, height);
         const renderer = instance.renderer;
-        const ready = !renderer.needsRedraw && instance.hasView && instance.view?.width === width && instance.view?.height === height;
+        const ready = renderer.complete && instance.hasView && instance.view?.width === width && instance.view?.height === height;
         this.eventHandler.fire('frame:ready', camera, layer, ready, ready ? 0 : 1);
         if (!ready) this.eventHandler.fire('frame:request');
         return renderer.stats.visible;
