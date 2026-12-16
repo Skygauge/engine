@@ -1,4 +1,5 @@
 import { Mat4 } from '../../core/math/mat4.js';
+import { now } from '../../core/time.js';
 import { Vec3 } from '../../core/math/vec3.js';
 import { CULLFACE_NONE, SEMANTIC_POSITION, FUNC_LESSEQUAL } from '../../platform/graphics/constants.js';
 import { BLEND_NONE } from '../constants.js';
@@ -34,6 +35,10 @@ import { gsplatNhtCompositeVS as compositeVSWGSL, gsplatNhtCompositePS as compos
  * @property {number} [targetHeight] - Height of the target. Defaults to the height.
  * @ignore
  */
+
+// How long the camera must stay still before its view renders at full resolution, in
+// milliseconds, so frames drawn between the camera updates of a motion keep the scaled view
+const MOTION_SETTLE_MS = 100;
 
 const _invModel = new Mat4();
 const _camPos = new Vec3();
@@ -91,7 +96,7 @@ class GSplatNhtInstance {
 
     /**
      * The resolution scale of the views rendered while the camera moves, in (0, 1]. Once the
-     * camera stops, the next frame renders the view at full resolution. 1 (default) always
+     * camera has stopped for 100 milliseconds, the next frame renders the view at full resolution. 1 (default) always
      * renders at full resolution. Needs a renderer that supports scaled views (WebGPU); others
      * render at full resolution.
      *
@@ -113,6 +118,13 @@ class GSplatNhtInstance {
      * @type {boolean}
      */
     _hasPrevView = false;
+
+    /**
+     * When the camera last moved, in milliseconds.
+     *
+     * @type {number}
+     */
+    _movedAt = -Infinity;
 
     /**
      * The scaled view of the current frame, as numbers.
@@ -279,7 +291,7 @@ class GSplatNhtInstance {
         const full = this._computeViewData(camera, width, height, this._viewData);
         const renderer = this.renderer;
 
-        // while the camera moves, a scaled view
+        // while the camera moves, and shortly after, a scaled view
         const prev = this._prevViewData;
         let moving = false;
         for (let i = 0; i < 19 && this._hasPrevView && !moving; i++) {
@@ -287,9 +299,11 @@ class GSplatNhtInstance {
         }
         prev.set(full);
         this._hasPrevView = true;
+        const time = now();
+        if (moving) this._movedAt = time;
         let data = full;
         const scale = this.motionScale;
-        if (moving && scale > 0 && scale < 1 && renderer.supportsScaledView) {
+        if (time - this._movedAt < MOTION_SETTLE_MS && scale > 0 && scale < 1 && renderer.supportsScaledView) {
             const scaledWidth = Math.max(1, Math.round(width * scale));
             const scaledHeight = Math.max(1, Math.round(height * scale));
             data = this._computeViewData(camera, scaledWidth, scaledHeight, this._scaledViewData);
