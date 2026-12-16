@@ -8,6 +8,7 @@ import { LightList } from './lighting/light-list.js';
 import { Material } from './materials/material.js';
 
 /**
+ * @import { GSplatNhtInstance } from './gsplat-nht/gsplat-nht-instance.js'
  * @import { Camera } from './camera.js'
  * @import { CameraComponent } from '../framework/components/camera/component.js'
  * @import { Light } from './light.js'
@@ -319,6 +320,14 @@ class Layer {
     gsplatPlacements = [];
 
     /**
+     * Native NHT splat instances rendered by the cameras of this layer.
+     *
+     * @type {GSplatNhtInstance[]}
+     * @ignore
+     */
+    gsplatNhtInstances = [];
+
+    /**
      * @type {Set<GSplatPlacement>}
      * @ignore
      */
@@ -591,6 +600,33 @@ class Layer {
             return;
         }
         this._refCounter--;
+    }
+
+    /**
+     * Adds a native NHT splat instance to this layer. Its composite mesh instance is added with it.
+     *
+     * @param {GSplatNhtInstance} instance - The instance.
+     * @ignore
+     */
+    addGSplatNht(instance) {
+        if (!this.gsplatNhtInstances.includes(instance)) {
+            this.gsplatNhtInstances.push(instance);
+            this.addMeshInstances([instance.meshInstance]);
+        }
+    }
+
+    /**
+     * Removes a native NHT splat instance from this layer.
+     *
+     * @param {GSplatNhtInstance} instance - The instance.
+     * @ignore
+     */
+    removeGSplatNht(instance) {
+        const index = this.gsplatNhtInstances.indexOf(instance);
+        if (index >= 0) {
+            this.gsplatNhtInstances.splice(index, 1);
+            this.removeMeshInstances([instance.meshInstance]);
+        }
     }
 
     /**

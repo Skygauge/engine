@@ -6,6 +6,7 @@ import { AssetReference } from '../../asset/asset-reference.js';
 import { Component } from '../component.js';
 import { Debug } from '../../../core/debug.js';
 import { GSplatPlacement } from '../../../scene/gsplat-unified/gsplat-placement.js';
+import { GSplatNhtInstance } from '../../../scene/gsplat-nht/gsplat-nht-instance.js';
 import { PickerId } from '../../../scene/picker-id.js';
 
 /**
@@ -78,6 +79,14 @@ class GSplatComponent extends Component {
      * @private
      */
     _instance = null;
+
+    /**
+     * The native NHT instance, when the resource is a native NHT resource.
+     *
+     * @type {GSplatNhtInstance|null}
+     * @private
+     */
+    _nht = null;
 
     /**
      * @type {GSplatPlacement|null}
@@ -725,6 +734,17 @@ class GSplatComponent extends Component {
     }
 
     /**
+     * The native NHT instance rendering the resource, when the resource is a native Neural Harmonic
+     * Textures resource, or null.
+     *
+     * @type {GSplatNhtInstance|null}
+     * @ignore
+     */
+    get nht() {
+        return this._nht;
+    }
+
+    /**
      * Sets a GSplat resource directly (for procedural/container splats).
      * When set, this takes precedence over the asset property.
      *
@@ -763,6 +783,12 @@ class GSplatComponent extends Component {
     /** @private */
     destroyInstance() {
 
+        if (this._nht) {
+            this.removeFromLayers();
+            this._nht.destroy();
+            this._nht = null;
+        }
+
         if (this._placement) {
             this.removeFromLayers();
             this._placement.destroy();
@@ -778,6 +804,14 @@ class GSplatComponent extends Component {
 
     /** @private */
     addToLayers() {
+
+        if (this._nht) {
+            const layers = this.system.app.scene.layers;
+            for (let i = 0; i < this._layers.length; i++) {
+                layers.getLayerById(this._layers[i])?.addGSplatNht(this._nht);
+            }
+            return;
+        }
 
         if (this._placement) {
             const layers = this.system.app.scene.layers;
@@ -803,6 +837,14 @@ class GSplatComponent extends Component {
     }
 
     removeFromLayers() {
+
+        if (this._nht) {
+            const layers = this.system.app.scene.layers;
+            for (let i = 0; i < this._layers.length; i++) {
+                layers.getLayerById(this._layers[i])?.removeGSplatNht(this._nht);
+            }
+            return;
+        }
 
         if (this._placement) {
             const layers = this.system.app.scene.layers;
@@ -833,7 +875,7 @@ class GSplatComponent extends Component {
     /** @private */
     onInsertChild() {
         if (this.enabled && this.entity.enabled) {
-            if (this._instance || this._placement) {
+            if (this._instance || this._placement || this._nht) {
                 this.addToLayers();
             }
         }
@@ -899,7 +941,7 @@ class GSplatComponent extends Component {
             this._evtLayerRemoved = layers.on('remove', this.onLayerRemoved, this);
         }
 
-        if (this._instance || this._placement) {
+        if (this._instance || this._placement || this._nht) {
             this.addToLayers();
         } else if (this.asset || this.asset === 0) {
             this._onGSplatAssetAdded();
@@ -1023,6 +1065,19 @@ class GSplatComponent extends Component {
         // Get resource from either direct resource or asset
         const resource = this._resource ?? this._assetReference.asset?.resource;
         if (!resource) return;
+
+        // native NHT splats render through their own pipeline, in both unified and legacy modes
+        if (resource.isNht) {
+            const app = this.system.app;
+            this._nht = new GSplatNhtInstance(resource, this.entity);
+            this._nht.renderer.onBinned = () => {
+                app.renderNextFrame = true;
+            };
+            if (this.enabled && this.entity.enabled) {
+                this.addToLayers();
+            }
+            return;
+        }
 
         if (this.unified) {
 

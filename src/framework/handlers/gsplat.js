@@ -1,4 +1,5 @@
 import { GSplatLcc2Parser } from '../parsers/gsplat-lcc2.js';
+import { GSplatNhtParser } from '../parsers/gsplat-nht.js';
 import { GSplatOctreeParser } from '../parsers/gsplat-octree.js';
 import { PlyParser } from '../parsers/ply.js';
 import { SogBundleParser } from '../parsers/sog-bundle.js';
@@ -50,6 +51,7 @@ class GSplatHandler extends ResourceHandler {
         this.addParser(new SogParser(app));             // .json (SOG meta)
         this.addParser(new GSplatOctreeParser(app));    // lod-meta.json
         this.addParser(new GSplatLcc2Parser(app));      // .lcc2
+        this.addParser(new GSplatNhtParser(app));       // .nht (native Neural Harmonic Textures)
     }
 }
 

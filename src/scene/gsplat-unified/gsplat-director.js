@@ -4,6 +4,7 @@ import { GSPLAT_FORWARD, GSPLAT_SHADOW } from '../constants.js';
 import { GSplatResourceCleanup } from '../gsplat/gsplat-resource-cleanup.js';
 
 /**
+ * @import { GSplatNhtInstance } from '../gsplat-nht/gsplat-nht-instance.js'
  * @import { LayerComposition } from '../composition/layer-composition.js'
  * @import { Camera } from '../camera.js'
  * @import { Layer } from '../layer.js'
@@ -410,6 +411,13 @@ class GSplatDirector {
                 const layer = comp.getLayerById(layerIds[j]);
                 if (layer?.enabled) {
 
+                    // native NHT splats render through their own compute / fragment pipeline, prepared
+                    // here with the other splat work, before the frame graph renders the camera
+                    const nhtInstances = layer.gsplatNhtInstances;
+                    for (let k = 0; k < nhtInstances.length; k++) {
+                        gsplatCount += this.prepareNht(nhtInstances[k], camera, layer);
+                    }
+
                     // check if there are any placements
                     const hasNormalPlacements = layer.gsplatPlacements.length > 0;
                     const hasShadowCasters = layer.gsplatShadowCasters.length > 0;
@@ -473,6 +481,30 @@ class GSplatDirector {
         this.gsplat.frameEnd();
 
         tempDirtyLayers.clear();
+    }
+
+    /**
+     * Renders a native NHT instance for a camera at the resolution of the camera's target, and fires
+     * the frame:ready event once it has drawn the camera's current view.
+     *
+     * @param {GSplatNhtInstance} instance - The instance.
+     * @param {Camera} camera - The camera.
+     * @param {Layer} layer - The layer.
+     * @returns {number} The number of splats visible in the last rendered view.
+     * @private
+     */
+    prepareNht(instance, camera, layer) {
+        const target = camera.renderTarget;
+        const device = this.device;
+        const rect = camera.rect;
+        const width = Math.max(1, Math.round((target ? target.width : device.width) * rect.z));
+        const height = Math.max(1, Math.round((target ? target.height : device.height) * rect.w));
+        instance.prepareView(camera, width, height);
+        const renderer = instance.renderer;
+        const ready = !renderer.needsRedraw && instance._viewKey !== '' && instance.view?.width === width && instance.view?.height === height;
+        this.eventHandler.fire('frame:ready', camera, layer, ready, ready ? 0 : 1);
+        if (!ready) this.eventHandler.fire('frame:request');
+        return renderer.stats.visible;
     }
 
     /**
