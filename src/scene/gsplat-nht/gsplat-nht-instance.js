@@ -37,10 +37,28 @@ const _camPos = new Vec3();
 const _axis = new Vec3();
 
 /**
+ * @param {Float64Array} d - The view as numbers, see {@link GSplatNhtInstance#_computeViewData}.
+ * @returns {GSplatNhtView} The view.
+ */
+const viewFromData = d => ({
+    eye: [d[0], d[1], d[2]],
+    right: [d[3], d[4], d[5]],
+    down: [d[6], d[7], d[8]],
+    forward: [d[9], d[10], d[11]],
+    optics: [d[12], d[13], d[14], d[15]],
+    width: d[16],
+    height: d[17],
+    minRadius: d[18]
+});
+
+/**
  * Renders a native NHT resource for the cameras that render a layer it is on. The renderer (WebGPU
  * compute, or the WebGL 2 fragment pipeline) produces the color and the optical depth of the view,
  * which a full screen composite writes into the camera's color and depth buffers, so the splats
  * depth test with the rest of the scene and depth readers (picking, depth effects) see them.
+ *
+ * The splats are rendered for one view at a time, the last camera that prepared the instance, and
+ * the node's transform is expected to be rigid: the native metric depths are in model units.
  *
  * @ignore
  */
@@ -69,11 +87,26 @@ class GSplatNhtInstance {
     minRadius = 0;
 
     /**
-     * A key of the last rendered view, to skip rendering when the view did not change.
+     * The view of the current frame, as numbers: eye, right, down, forward, optics, width, height,
+     * coarse radius. Compared with the last rendered view to skip rendering an unchanged view.
      *
-     * @type {string}
+     * @type {Float64Array}
      */
-    _viewKey = '';
+    _viewData = new Float64Array(19);
+
+    /**
+     * The last rendered view, as numbers.
+     *
+     * @type {Float64Array}
+     */
+    _lastViewData = new Float64Array(19);
+
+    /**
+     * Whether {@link _lastViewData} holds a rendered view.
+     *
+     * @type {boolean}
+     */
+    hasView = false;
 
     /**
      * The last view rendered.
@@ -137,6 +170,49 @@ class GSplatNhtInstance {
     }
 
     /**
+     * Writes the model space pinhole view of a camera into an array of numbers: eye, right, down,
+     * forward, optics (fx, fy, cx, cy in pixels), width, height, coarse radius.
+     *
+     * @param {Camera} camera - The camera.
+     * @param {number} width - Target width in pixels.
+     * @param {number} height - Target height in pixels.
+     * @param {Float64Array} out - Receives the view, 19 numbers.
+     * @returns {Float64Array} The view.
+     * @private
+     */
+    _computeViewData(camera, width, height, out) {
+        _invModel.copy(this.node.getWorldTransform()).invert();
+        const cam = camera.node.getWorldTransform();
+        cam.getTranslation(_camPos);
+        _invModel.transformPoint(_camPos, _camPos);
+        out[0] = _camPos.x;
+        out[1] = _camPos.y;
+        out[2] = _camPos.z;
+
+        // right (+x), down (-y), forward (-z) axes of the camera, in model space
+        const d = cam.data;
+        for (let i = 0; i < 3; i++) {
+            const sign = i === 0 ? 1 : -1;
+            _axis.set(sign * d[i * 4], sign * d[i * 4 + 1], sign * d[i * 4 + 2]);
+            _invModel.transformVector(_axis, _axis).normalize();
+            out[3 + i * 3] = _axis.x;
+            out[4 + i * 3] = _axis.y;
+            out[5 + i * 3] = _axis.z;
+        }
+
+        // pixel intrinsics from the projection matrix, including an off-center principal point
+        const p = camera.projectionMatrix.data;
+        out[12] = p[0] * width / 2;
+        out[13] = p[5] * height / 2;
+        out[14] = width / 2 * (1 - p[8]);
+        out[15] = height / 2 * (1 + p[9]);
+        out[16] = width;
+        out[17] = height;
+        out[18] = this.minRadius;
+        return out;
+    }
+
+    /**
      * Builds the model space pinhole view of a camera.
      *
      * @param {Camera} camera - The camera.
@@ -145,49 +221,32 @@ class GSplatNhtInstance {
      * @returns {GSplatNhtView} The view.
      */
     computeView(camera, width, height) {
-        _invModel.copy(this.node.getWorldTransform()).invert();
-        const cam = camera.node.getWorldTransform();
-        cam.getTranslation(_camPos);
-        _invModel.transformPoint(_camPos, _camPos);
-
-        const axis = (index, sign) => {
-            const d = cam.data;
-            _axis.set(sign * d[index * 4], sign * d[index * 4 + 1], sign * d[index * 4 + 2]);
-            _invModel.transformVector(_axis, _axis).normalize();
-            return [_axis.x, _axis.y, _axis.z];
-        };
-
-        // pixel intrinsics from the projection matrix, including an off-center principal point
-        const p = camera.projectionMatrix.data;
-        return {
-            eye: [_camPos.x, _camPos.y, _camPos.z],
-            right: axis(0, 1),
-            down: axis(1, -1),
-            forward: axis(2, -1),
-            optics: [p[0] * width / 2, p[5] * height / 2, width / 2 * (1 - p[8]), height / 2 * (1 + p[9])],
-            width,
-            height,
-            minRadius: this.minRadius
-        };
+        return viewFromData(this._computeViewData(camera, width, height, new Float64Array(19)));
     }
 
     /**
-     * Renders the splats for a camera, unless its view did not change since the last frame.
+     * Renders the splats for a camera, unless its view did not change since the last rendered
+     * frame.
      *
      * @param {Camera} camera - The camera.
      * @param {number} width - Target width in pixels.
      * @param {number} height - Target height in pixels.
-     * @param {GSplatNhtView} [view] - An explicit view to render instead of the camera's view.
      * @returns {boolean} True if a new frame was rendered.
      */
-    prepareView(camera, width, height, view) {
-        view ??= this.computeView(camera, width, height);
-        const key = JSON.stringify(view);
+    prepareView(camera, width, height) {
+        const data = this._computeViewData(camera, width, height, this._viewData);
+        const last = this._lastViewData;
+        let changed = !this.hasView;
+        for (let i = 0; i < 19 && !changed; i++) {
+            changed = data[i] !== last[i];
+        }
         const renderer = this.renderer;
         let rendered = false;
-        if (key !== this._viewKey || renderer.needsRedraw) {
+        if (changed || renderer.needsRedraw) {
+            const view = viewFromData(data);
             if (renderer.render(view) !== false) {
-                this._viewKey = key;
+                last.set(data);
+                this.hasView = true;
                 this.view = view;
                 this.renderCount++;
                 rendered = true;
@@ -206,7 +265,7 @@ class GSplatNhtInstance {
      * Forces the next {@link prepareView} to render.
      */
     invalidate() {
-        this._viewKey = '';
+        this.hasView = false;
     }
 
     /**
