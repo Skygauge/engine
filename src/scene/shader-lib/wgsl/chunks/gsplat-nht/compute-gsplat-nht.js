@@ -457,8 +457,8 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
 `;
 
 /**
- * The decoder and the sRGB encoding of a band of pixels, fused: the activations of a tile of 64
- * pixels stay in workgroup memory through the four fully connected layers, with FP16 inputs and
+ * The decoder and the sRGB encoding of a band of pixels, fused: the activations of a tile of pixels
+ * (64, 32 or 16, as the workgroup memory of the device allows) stay in workgroup memory through the four fully connected layers, with FP16 inputs and
  * weights, an FP32 accumulator rounded to FP16 after each tile of 16 inputs (as the native tensor
  * core inference does), ReLU on the hidden layers and a sigmoid on the output.
  *
@@ -474,8 +474,13 @@ var<storage, read> features: array<u32>;
 var<storage, read> weightsF32: array<vec4f>;
 var nhtColor: texture_storage_2d<rgba8unorm, write>;
 
-// activations, input-major: 4 consecutive pixels of an input per vector (128 inputs x 64 pixels)
-var<workgroup> activations: array<vec4f, 2048>;
+// pixels of a tile, its vectors of 4 pixels, and the threads: 4 pixels by 8 neurons each
+const TILE_PX: u32 = {TILE_PX}u;
+const TILE_VECTORS: u32 = TILE_PX / 4u;
+const THREADS: u32 = TILE_VECTORS * 16u;
+
+// activations, input-major: 4 consecutive pixels of an input per vector (128 inputs)
+var<workgroup> activations: array<vec4f, 128u * TILE_VECTORS>;
 // the weights of a tile of 16 inputs, input-major: 4 consecutive neurons per vector
 var<workgroup> weightTile: array<vec4f, 512>;
 
@@ -486,17 +491,17 @@ fn srgb(value: vec3f) -> vec3f {
 
 // a hidden layer of 128 neurons over the activations, in place; offset of its weights in vectors
 fn hiddenLayer(inputs: u32, offset: u32, lane: u32, zero: u32) {
-    let pg = lane % 16u;
-    let ng = lane / 16u;
+    let pg = lane % TILE_VECTORS;
+    let ng = lane / TILE_VECTORS;
     // for each of the thread's 4 pixels, its 8 neurons as two vectors
     var acc: array<vec4f, 8>;
     for (var k = 0u; k < inputs; k += 16u) {
-        for (var e = lane; e < 512u; e += 256u) {
+        for (var e = lane; e < 512u; e += THREADS) {
             weightTile[e] = weightsF32[offset + k * 32u + e];
         }
         workgroupBarrier();
         for (var i = 0u; i < 16u; i++) {
-            let a = activations[(k + i) * 16u + pg];
+            let a = activations[(k + i) * TILE_VECTORS + pg];
             let w0 = weightTile[i * 32u + ng * 2u];
             let w1 = weightTile[i * 32u + ng * 2u + 1u];
             acc[0] = fma(vec4f(a.x), w0, acc[0]);
@@ -520,21 +525,21 @@ fn hiddenLayer(inputs: u32, offset: u32, lane: u32, zero: u32) {
     }
     for (var h = 0u; h < 2u; h++) {
         for (var c = 0u; c < 4u; c++) {
-            activations[(ng * 8u + h * 4u + c) * 16u + pg] = vec4f(acc[h][c], acc[2u + h][c], acc[4u + h][c], acc[6u + h][c]);
+            activations[(ng * 8u + h * 4u + c) * TILE_VECTORS + pg] = vec4f(acc[h][c], acc[2u + h][c], acc[4u + h][c], acc[6u + h][c]);
         }
     }
     workgroupBarrier();
 }
 
-@compute @workgroup_size(256)
+@compute @workgroup_size(THREADS)
 fn main(@builtin(workgroup_id) block: vec3u, @builtin(local_invocation_index) lane: u32) {
     let pixelCount = uniform.nhtDense.x * uniform.nhtDense.y;
-    let firstPixel = (block.y * 65535u + block.x) * 64u;
+    let firstPixel = (block.y * 65535u + block.x) * TILE_PX;
 
     // stage the 48 input features: per job, 4 consecutive pixels of one word (two inputs)
-    for (var e = lane; e < 384u; e += 256u) {
-        let quad = e % 16u;
-        let word = e / 16u;
+    for (var e = lane; e < TILE_VECTORS * 24u; e += THREADS) {
+        let quad = e % TILE_VECTORS;
+        let word = e / TILE_VECTORS;
         var lo = vec4f(0.0);
         var hi = vec4f(0.0);
         for (var p = 0u; p < 4u; p++) {
@@ -545,8 +550,8 @@ fn main(@builtin(workgroup_id) block: vec3u, @builtin(local_invocation_index) la
                 hi[p] = v.y;
             }
         }
-        activations[(2u * word) * 16u + quad] = lo;
-        activations[(2u * word + 1u) * 16u + quad] = hi;
+        activations[(2u * word) * TILE_VECTORS + quad] = lo;
+        activations[(2u * word + 1u) * TILE_VECTORS + quad] = hi;
     }
     workgroupBarrier();
 
@@ -556,18 +561,18 @@ fn main(@builtin(workgroup_id) block: vec3u, @builtin(local_invocation_index) la
     hiddenLayer(128u, 5632u, lane, zero);
 
     // output layer: the 3 color neurons (of 16) of a pixel per thread
-    if (lane < 64u) {
+    for (var px = lane; px < TILE_PX; px += THREADS) {
         var acc = vec4f(0.0);
         for (var k = 0u; k < 128u; k += 16u) {
             for (var i = 0u; i < 16u; i++) {
-                let a = activations[(k + i) * 16u + lane / 4u][lane % 4u];
+                let a = activations[(k + i) * TILE_VECTORS + px / 4u][px % 4u];
                 acc = fma(vec4f(a), weightsF32[9728u + (k + i) * 4u], acc);
             }
             acc = nhtRound16v4(acc, zero);
         }
         let exp16 = nhtRound16v4(exp(-acc), zero);
         let rgb = nhtRound16v4(vec4f(1.0) / nhtRound16v4(vec4f(1.0) + exp16, zero), zero).xyz;
-        let pixel = firstPixel + lane;
+        let pixel = firstPixel + px;
         if (pixel < pixelCount) {
             let x = pixel % uniform.nhtDense.x;
             let y = pixel / uniform.nhtDense.x + uniform.nhtDense.z;
