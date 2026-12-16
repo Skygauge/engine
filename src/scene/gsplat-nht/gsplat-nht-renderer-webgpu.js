@@ -27,8 +27,8 @@ const TILE = 16;
 // Upper bound of the bytes of a feature buffer, which bounds the rows of a band.
 const STAGE_BYTES = 64 * 1024 * 1024;
 
-// Bytes of the features of a pixel: 48 FP16 values.
-const FEATURE_BYTES = 96;
+// Bytes of the features stored per pixel: 34 FP16 values (the other 14 decoder inputs are constant).
+const FEATURE_BYTES = 68;
 
 // FP16 decoder weights (words) and their FP32 copy (values).
 const WEIGHT_WORDS = 20480;

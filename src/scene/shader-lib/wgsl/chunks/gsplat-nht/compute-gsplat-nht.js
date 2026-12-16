@@ -18,6 +18,13 @@ import sortIndirectArgsCS from '../common/comp/sort-indirect-args.js';
 // over the normal FP16 range. Below it (magnitudes under 2^-14) the result keeps 10 mantissa bits
 // instead of the fixed 2^-24 step of FP16 subnormals, within 2^-25, and beyond 65504 it stays finite
 // instead of overflowing to infinity.
+// The words of the decoder inputs stored per pixel: 12 of the latent features and 5 of the view
+// direction encoding (the last ending with the first constant input of 1). The remaining 14 inputs,
+// all 1, are not stored.
+const nhtFeatureWords = /* wgsl */`
+const FEATURE_WORDS: u32 = 17u;
+`;
+
 const nhtHalfSource = /* wgsl */`
 fn nhtRound16v4(v: vec4f) -> vec4f {
     let b = bitcast<vec4u>(v);
@@ -296,6 +303,7 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(num_workgroups) groups: vec3u
  */
 export const computeGsplatNhtRasterSource = /* wgsl */`
 ${cameraUniforms}
+${nhtFeatureWords}
 // first pixel row of the band, rows of the band, first tile row of the band, unused
 uniform nhtBand: vec4u;
 
@@ -410,7 +418,7 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_id) lid: vec
     }
 
     if (!inside) { return; }
-    let dest = ((py - uniform.nhtBand.x) * uniform.nhtImage.x + px) * 24u;
+    let dest = ((py - uniform.nhtBand.x) * uniform.nhtImage.x + px) * FEATURE_WORDS;
     for (var j = 0u; j < 12u; j++) { features[dest + j] = pack2x16float(latent[j]); }
     let d = ray * 3.0;
     features[dest + 12u] = pack2x16float(vec2f(0.282094791773878, -0.488602511902920 * d.y));
@@ -418,7 +426,6 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_id) lid: vec
     features[dest + 14u] = pack2x16float(vec2f(1.092548430592079 * d.x * d.y, -1.092548430592079 * d.y * d.z));
     features[dest + 15u] = pack2x16float(vec2f(0.946174695757560 * d.z * d.z - 0.315391565252520, -1.092548430592079 * d.x * d.z));
     features[dest + 16u] = pack2x16float(vec2f(0.546274215296040 * (d.x * d.x - d.y * d.y), 1.0));
-    for (var j = 17u; j < 24u; j++) { features[dest + j] = pack2x16float(vec2f(1.0)); }
     // r: native expected depth, g: coverage, b: optical depth of the ray hits
     let coverage = 1.0 - transmission;
     let hitDepth = select(0.0, depthSum / max(depthWeight, 1.0e-8), depthWeight >= 1.0 / 255.0);
@@ -468,6 +475,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
  */
 export const computeGsplatNhtDecodeSource = /* wgsl */`
 ${nhtHalfSource}
+${nhtFeatureWords}
 // width, rows of the band, first pixel row of the band, unused
 uniform nhtDense: vec4u;
 
@@ -582,7 +590,8 @@ fn main(@builtin(workgroup_id) block: vec3u, @builtin(local_invocation_index) la
     if (lane < 8u) { atomicStore(&liveMask[lane], 0u); }
     workgroupBarrier();
     #endif
-    // stage the 48 input features: per job, 4 consecutive pixels of one word (two inputs)
+    // stage the 48 input features: per job, 4 consecutive pixels of one word (two inputs), the
+    // words past the stored ones the constant inputs of 1
     for (var e = lane; e < TILE_VECTORS * 24u; e += THREADS) {
         let quad = e % TILE_VECTORS;
         let word = e / TILE_VECTORS;
@@ -592,7 +601,10 @@ fn main(@builtin(workgroup_id) block: vec3u, @builtin(local_invocation_index) la
             let q = quad * 4u + p;
             let xy = origin + vec2u(q % BLOCK_W, q / BLOCK_W);
             if (xy.x < uniform.nhtDense.x && xy.y < uniform.nhtDense.y) {
-                let v = unpack2x16float(features[(xy.y * uniform.nhtDense.x + xy.x) * 24u + word]);
+                var v = vec2f(1.0);
+                if (word < FEATURE_WORDS) {
+                    v = unpack2x16float(features[(xy.y * uniform.nhtDense.x + xy.x) * FEATURE_WORDS + word]);
+                }
                 lo[p] = v.x;
                 hi[p] = v.y;
             }
