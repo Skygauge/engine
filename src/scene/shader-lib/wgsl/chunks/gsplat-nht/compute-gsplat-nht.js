@@ -479,12 +479,21 @@ var nhtColor: texture_storage_2d<rgba8unorm, write>;
 const TILE_PX: u32 = {TILE_PX}u;
 const TILE_VECTORS: u32 = TILE_PX / 4u;
 const THREADS: u32 = TILE_VECTORS * 16u;
+// a tile is a block of pixels BLOCK_W wide, whose activations are zero for more inputs alike than
+// a row of pixels
+const BLOCK_W: u32 = 8u;
+const BLOCK_H: u32 = TILE_PX / BLOCK_W;
 const PREFETCH: u32 = 512u / THREADS;
 
 // activations, input-major: 4 consecutive pixels of an input per vector (128 inputs)
 var<workgroup> activations: array<vec4f, 128u * TILE_VECTORS>;
 // the weights of a tile of 16 inputs, input-major: 4 consecutive neurons per vector
 var<workgroup> weightTile: array<vec4f, 512>;
+#ifdef NHT_SPARSE
+// two masks of the 128 inputs nonzero for a pixel of the tile, written and read by alternate layers
+// (left out where the workgroup memory holds only the smallest tile)
+var<workgroup> liveMask: array<atomic<u32>, 8>;
+#endif
 
 fn srgb(value: vec3f) -> vec3f {
     let c = clamp(value, vec3f(0.0), vec3f(1.0));
@@ -492,9 +501,14 @@ fn srgb(value: vec3f) -> vec3f {
 }
 
 // a hidden layer of 128 neurons over the activations, in place; offset of its weights in vectors
-fn hiddenLayer(inputs: u32, offset: u32, lane: u32) {
+fn hiddenLayer(inputs: u32, offset: u32, lane: u32, maskIn: u32, maskOut: u32) {
     let pg = lane % TILE_VECTORS;
     let ng = lane / TILE_VECTORS;
+    #ifdef NHT_SPARSE
+    var live: array<u32, 4>;
+    for (var j = 0u; j < 4u; j++) { live[j] = atomicLoad(&liveMask[maskIn + j]); }
+    if (lane < 4u) { atomicStore(&liveMask[maskOut + lane], 0u); }
+    #endif
     // for each of the thread's 4 pixels, its 8 neurons as two vectors
     var acc: array<vec4f, 8>;
     // the next weight tile, prefetched into registers while the current one is used
@@ -506,7 +520,17 @@ fn hiddenLayer(inputs: u32, offset: u32, lane: u32) {
         if (k + 16u < inputs) {
             for (var j = 0u; j < PREFETCH; j++) { pending[j] = weightsF32[offset + (k + 16u) * 32u + lane + j * THREADS]; }
         }
+        // the inputs zero for every pixel of the tile (after ReLU, mostly) are skipped: their products
+        // add nothing, so the sums are unchanged but for the sign of a zero
+        #ifdef NHT_SPARSE
+        var m = (live[k / 32u] >> (k % 32u)) & 0xffffu;
+        loop {
+            if (m == 0u) { break; }
+            let i = firstTrailingBit(m);
+            m &= m - 1u;
+        #else
         for (var i = 0u; i < 16u; i++) {
+        #endif
             let a = activations[(k + i) * TILE_VECTORS + pg];
             let w0 = weightTile[i * 32u + ng * 2u];
             let w1 = weightTile[i * 32u + ng * 2u + 1u];
@@ -529,6 +553,17 @@ fn hiddenLayer(inputs: u32, offset: u32, lane: u32) {
     for (var n = 0u; n < 8u; n++) {
         acc[n] = max(acc[n], vec4f(0.0));
     }
+    #ifdef NHT_SPARSE
+    // mark the thread's neurons nonzero for any of its pixels
+    var bits = 0u;
+    for (var h = 0u; h < 2u; h++) {
+        let nz = (acc[h] + acc[2u + h] + acc[4u + h] + acc[6u + h]) > vec4f(0.0);
+        for (var c = 0u; c < 4u; c++) {
+            if (nz[c]) { bits |= 1u << (h * 4u + c); }
+        }
+    }
+    atomicOr(&liveMask[maskOut + ng / 4u], bits << ((ng % 4u) * 8u));
+    #endif
     for (var h = 0u; h < 2u; h++) {
         for (var c = 0u; c < 4u; c++) {
             activations[(ng * 8u + h * 4u + c) * TILE_VECTORS + pg] = vec4f(acc[h][c], acc[2u + h][c], acc[4u + h][c], acc[6u + h][c]);
@@ -539,9 +574,14 @@ fn hiddenLayer(inputs: u32, offset: u32, lane: u32) {
 
 @compute @workgroup_size(THREADS)
 fn main(@builtin(workgroup_id) block: vec3u, @builtin(local_invocation_index) lane: u32) {
-    let pixelCount = uniform.nhtDense.x * uniform.nhtDense.y;
-    let firstPixel = (block.y * 65535u + block.x) * TILE_PX;
+    let blocksX = (uniform.nhtDense.x + BLOCK_W - 1u) / BLOCK_W;
+    let blockIndex = block.y * 65535u + block.x;
+    let origin = vec2u((blockIndex % blocksX) * BLOCK_W, (blockIndex / blocksX) * BLOCK_H);
 
+    #ifdef NHT_SPARSE
+    if (lane < 8u) { atomicStore(&liveMask[lane], 0u); }
+    workgroupBarrier();
+    #endif
     // stage the 48 input features: per job, 4 consecutive pixels of one word (two inputs)
     for (var e = lane; e < TILE_VECTORS * 24u; e += THREADS) {
         let quad = e % TILE_VECTORS;
@@ -549,21 +589,26 @@ fn main(@builtin(workgroup_id) block: vec3u, @builtin(local_invocation_index) la
         var lo = vec4f(0.0);
         var hi = vec4f(0.0);
         for (var p = 0u; p < 4u; p++) {
-            let pixel = firstPixel + quad * 4u + p;
-            if (pixel < pixelCount) {
-                let v = unpack2x16float(features[pixel * 24u + word]);
+            let q = quad * 4u + p;
+            let xy = origin + vec2u(q % BLOCK_W, q / BLOCK_W);
+            if (xy.x < uniform.nhtDense.x && xy.y < uniform.nhtDense.y) {
+                let v = unpack2x16float(features[(xy.y * uniform.nhtDense.x + xy.x) * 24u + word]);
                 lo[p] = v.x;
                 hi[p] = v.y;
             }
         }
+        #ifdef NHT_SPARSE
+        let liveBits = select(0u, 1u, any(lo != vec4f(0.0))) | select(0u, 2u, any(hi != vec4f(0.0)));
+        if (liveBits != 0u) { atomicOr(&liveMask[word / 16u], liveBits << ((2u * word) % 32u)); }
+        #endif
         activations[(2u * word) * TILE_VECTORS + quad] = lo;
         activations[(2u * word + 1u) * TILE_VECTORS + quad] = hi;
     }
     workgroupBarrier();
 
-    hiddenLayer(48u, 0u, lane);
-    hiddenLayer(128u, 1536u, lane);
-    hiddenLayer(128u, 5632u, lane);
+    hiddenLayer(48u, 0u, lane, 0u, 4u);
+    hiddenLayer(128u, 1536u, lane, 4u, 0u);
+    hiddenLayer(128u, 5632u, lane, 0u, 4u);
 
     // output layer: the 3 color neurons (of 16) of a pixel per thread
     for (var px = lane; px < TILE_PX; px += THREADS) {
@@ -577,11 +622,9 @@ fn main(@builtin(workgroup_id) block: vec3u, @builtin(local_invocation_index) la
         }
         let exp16 = nhtRound16v4(exp(-acc));
         let rgb = nhtRound16v4(vec4f(1.0) / nhtRound16v4(vec4f(1.0) + exp16)).xyz;
-        let pixel = firstPixel + px;
-        if (pixel < pixelCount) {
-            let x = pixel % uniform.nhtDense.x;
-            let y = pixel / uniform.nhtDense.x + uniform.nhtDense.z;
-            textureStore(nhtColor, vec2u(x, y), vec4f(srgb(rgb), 1.0));
+        let xy = origin + vec2u(px % BLOCK_W, px / BLOCK_W);
+        if (xy.x < uniform.nhtDense.x && xy.y < uniform.nhtDense.y) {
+            textureStore(nhtColor, vec2u(xy.x, xy.y + uniform.nhtDense.z), vec4f(srgb(rgb), 1.0));
         }
     }
 }

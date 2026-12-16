@@ -103,6 +103,9 @@ class GSplatNhtRendererWebgpu {
         // staged weights (8 KB) fit the workgroup memory of the device (16 KB is always available)
         const workgroupBytes = device.limits.maxComputeWorkgroupStorageSize || 16384;
         this._decodeTile = [64, 32, 16].find(tile => tile * 512 + 8192 <= workgroupBytes) ?? 16;
+        // the masks of the inputs skipped for the tile take 32 bytes more
+        const decodeDefines = new Map([['{TILE_PX}', String(this._decodeTile)]]);
+        if (this._decodeTile * 512 + 8192 + 32 <= workgroupBytes) decodeDefines.set('NHT_SPARSE', '');
 
         const shader = (name, cshader, cdefines) => new Shader(device, {
             name, shaderLanguage: SHADERLANGUAGE_WGSL, cshader, cdefines
@@ -116,7 +119,7 @@ class GSplatNhtRendererWebgpu {
             ranges: shader('NhtRanges', computeGsplatNhtRangesSource),
             raster: shader('NhtRaster', computeGsplatNhtRasterSource),
             weights: shader('NhtWeights', computeGsplatNhtWeightsSource),
-            decode: shader('NhtDecode', computeGsplatNhtDecodeSource, new Map([['{TILE_PX}', String(this._decodeTile)]]))
+            decode: shader('NhtDecode', computeGsplatNhtDecodeSource, decodeDefines)
         };
 
         this._project = new Compute(device, this._shaders.project, 'NhtProject');
@@ -420,7 +423,8 @@ class GSplatNhtRendererWebgpu {
             raster.setupDispatch(tilesX, Math.ceil(bandRows / TILE), 1);
             device.computeDispatch([raster], 'NhtRaster');
 
-            const pixelTiles = Math.ceil(width * bandRows / this._decodeTile);
+            // blocks of 8 pixels wide
+            const pixelTiles = Math.ceil(width / 8) * Math.ceil(bandRows / (this._decodeTile / 8));
             const tilesXGroups = Math.min(pixelTiles, 65535);
             const tilesYGroups = Math.ceil(pixelTiles / 65535);
             const decode = band.decode;
