@@ -51,9 +51,21 @@ void main(void) {
     float transmission = 1.0;
     float depthSum = 0.0, depthWeight = 0.0, expectedSum = 0.0;
     float opticalRayScale = dot(ray, nhtForward);
+    #ifdef TILE_BOXES
+    // the 4x4 pixel block of the pixel in its tile
+    uint blockX = uint(pixel.x & 15) >> 2u, blockY = uint((pixel.y + nhtBand.w) & 15) >> 2u;
+    #endif
     uint end = tileValue(tile + 1u);
     for (uint hit = tileValue(tile); hit < end; hit++) {
-        uint id = tileValue(hit);
+        uint entry = tileValue(hit);
+        #ifdef TILE_BOXES
+        // skip the splats whose screen box misses the block: their alpha is below 1/255
+        if (blockX < ((entry >> 24u) & 3u) || blockX > ((entry >> 26u) & 3u) ||
+            blockY < ((entry >> 28u) & 3u) || blockY > (entry >> 30u)) continue;
+        uint id = entry & 0xffffffu;
+        #else
+        uint id = entry;
+        #endif
         uint g = id * 4u;
         vec4 meanOpacity = texelFetch(nhtGeometry, dataAddress(g), 0);
         vec3 localX = texelFetch(nhtGeometry, dataAddress(g + 1u), 0).xyz;
@@ -112,7 +124,11 @@ uniform highp usampler2D nhtFeatures0;
 uniform highp usampler2D nhtFeatures1;
 uniform highp usampler2D nhtFeatures2;
 #else
-uniform highp usampler2D nhtActivations;
+// the activations of pixel x are in texture x % 4, column x / 4
+uniform highp usampler2D nhtActivations0;
+uniform highp usampler2D nhtActivations1;
+uniform highp usampler2D nhtActivations2;
+uniform highp usampler2D nhtActivations3;
 #endif
 #ifdef FINAL_LAYER
 uniform highp sampler2D nhtAuxBand;
@@ -139,54 +155,104 @@ uvec4 inputGroup(int group, ivec2 pixel, vec3 d) {
 }
 #endif
 
-void main(void) {
-    ivec2 location = ivec2(gl_FragCoord.xy);
-    #ifdef FINAL_LAYER
-    // the final layer writes the band into the full size outputs
-    location.y -= nhtBand.w;
-    #endif
-    int group = location.y / nhtBand.y;
-    ivec2 pixel = ivec2(location.x, location.y % nhtBand.y);
-    vec4 h0 = vec4(0.0), h1 = vec4(0.0);
-    #ifdef FIRST_LAYER
-    vec3 d = 3.0 * sceneRay(pixel);
-    #endif
+#ifdef FINAL_LAYER
 
+// the final layer evaluates a pixel and writes the band into the full size outputs
+void main(void) {
+    ivec2 pixel = ivec2(gl_FragCoord.xy) - ivec2(0, nhtBand.w);
+    vec4 h0 = vec4(0.0);
     for (int k = 0; k < INPUT_GROUPS; k++) {
-        #ifdef FIRST_LAYER
-        uvec4 values = inputGroup(k, pixel, d);
-        #else
-        uvec4 values = texelFetch(nhtActivations, pixel + ivec2(0, k * nhtBand.y), 0);
-        #endif
+        ivec2 at = ivec2(pixel.x >> 2, pixel.y + k * nhtBand.y);
+        uvec4 a0 = texelFetch(nhtActivations0, at, 0);
+        uvec4 a1 = texelFetch(nhtActivations1, at, 0);
+        uvec4 a2 = texelFetch(nhtActivations2, at, 0);
+        uvec4 a3 = texelFetch(nhtActivations3, at, 0);
+        int q = pixel.x & 3;
+        uvec4 values = q == 0 ? a0 : q == 1 ? a1 : q == 2 ? a2 : a3;
         for (int j = 0; j < 4; j++) {
             vec2 v = unpackHalf2x16(values[j]);
             int column = k * 8 + j * 2;
-            uvec4 w0 = texelFetch(nhtWeights, ivec2(column, WEIGHT_ROW + group), 0);
-            uvec4 w1 = texelFetch(nhtWeights, ivec2(column + 1, WEIGHT_ROW + group), 0);
+            uvec4 w0 = texelFetch(nhtWeights, ivec2(column, WEIGHT_ROW), 0);
+            uvec4 w1 = texelFetch(nhtWeights, ivec2(column + 1, WEIGHT_ROW), 0);
             h0 += v.x * vec4(unpackHalf2x16(w0.x), unpackHalf2x16(w0.y));
             h0 += v.y * vec4(unpackHalf2x16(w1.x), unpackHalf2x16(w1.y));
-            #ifndef FINAL_LAYER
-            h1 += v.x * vec4(unpackHalf2x16(w0.z), unpackHalf2x16(w0.w));
-            h1 += v.y * vec4(unpackHalf2x16(w1.z), unpackHalf2x16(w1.w));
-            #endif
         }
-        if (k % 2 == 1) {
-            h0 = halfRounded(h0);
-            h1 = halfRounded(h1);
-        }
+        if (k % 2 == 1) h0 = halfRounded(h0);
     }
-
-    #ifdef FINAL_LAYER
     vec4 exp16 = halfRounded(exp(-h0));
     vec3 linearRGB = halfRounded(vec4(1.0) / halfRounded(vec4(1.0) + exp16)).rgb;
     vec3 encoded = mix(1.055 * pow(linearRGB, vec3(1.0 / 2.4)) - 0.055, 12.92 * linearRGB,
         lessThanEqual(linearRGB, vec3(0.0031308)));
     pcFragColor0 = vec4(encoded, 1.0);
     pcFragColor1 = texelFetch(nhtAuxBand, pixel, 0);
-    #else
-    h0 = max(h0, vec4(0.0));
-    h1 = max(h1, vec4(0.0));
-    pcFragColor0 = uvec4(packHalf2x16(h0.xy), packHalf2x16(h0.zw), packHalf2x16(h1.xy), packHalf2x16(h1.zw));
-    #endif
 }
+
+#else
+
+// A hidden layer evaluates eight neurons (a group) of four adjacent pixels, which share the
+// weight fetches, and writes pixel x + i to output i.
+void main(void) {
+    ivec2 location = ivec2(gl_FragCoord.xy);
+    int group = location.y / nhtBand.y;
+    int row = location.y % nhtBand.y;
+    vec4 h0[4], h1[4];
+    for (int i = 0; i < 4; i++) {
+        h0[i] = vec4(0.0);
+        h1[i] = vec4(0.0);
+    }
+    #ifdef FIRST_LAYER
+    ivec2 pixels[4];
+    vec3 d[4];
+    for (int i = 0; i < 4; i++) {
+        pixels[i] = ivec2(min(location.x * 4 + i, nhtBand.x - 1), row);
+        d[i] = 3.0 * sceneRay(pixels[i]);
+    }
+    #endif
+
+    for (int k = 0; k < INPUT_GROUPS; k++) {
+        uvec4 values[4];
+        #ifdef FIRST_LAYER
+        for (int i = 0; i < 4; i++) values[i] = inputGroup(k, pixels[i], d[i]);
+        #else
+        ivec2 at = ivec2(location.x, row + k * nhtBand.y);
+        values[0] = texelFetch(nhtActivations0, at, 0);
+        values[1] = texelFetch(nhtActivations1, at, 0);
+        values[2] = texelFetch(nhtActivations2, at, 0);
+        values[3] = texelFetch(nhtActivations3, at, 0);
+        #endif
+        for (int j = 0; j < 4; j++) {
+            int column = k * 8 + j * 2;
+            uvec4 w0 = texelFetch(nhtWeights, ivec2(column, WEIGHT_ROW + group), 0);
+            uvec4 w1 = texelFetch(nhtWeights, ivec2(column + 1, WEIGHT_ROW + group), 0);
+            vec4 w0a = vec4(unpackHalf2x16(w0.x), unpackHalf2x16(w0.y));
+            vec4 w0b = vec4(unpackHalf2x16(w0.z), unpackHalf2x16(w0.w));
+            vec4 w1a = vec4(unpackHalf2x16(w1.x), unpackHalf2x16(w1.y));
+            vec4 w1b = vec4(unpackHalf2x16(w1.z), unpackHalf2x16(w1.w));
+            for (int i = 0; i < 4; i++) {
+                vec2 v = unpackHalf2x16(values[i][j]);
+                h0[i] += v.x * w0a;
+                h0[i] += v.y * w1a;
+                h1[i] += v.x * w0b;
+                h1[i] += v.y * w1b;
+            }
+        }
+        if (k % 2 == 1) {
+            for (int i = 0; i < 4; i++) {
+                h0[i] = halfRounded(h0[i]);
+                h1[i] = halfRounded(h1[i]);
+            }
+        }
+    }
+
+    for (int i = 0; i < 4; i++) {
+        h0[i] = max(h0[i], vec4(0.0));
+        h1[i] = max(h1[i], vec4(0.0));
+    }
+    pcFragColor0 = uvec4(packHalf2x16(h0[0].xy), packHalf2x16(h0[0].zw), packHalf2x16(h1[0].xy), packHalf2x16(h1[0].zw));
+    pcFragColor1 = uvec4(packHalf2x16(h0[1].xy), packHalf2x16(h0[1].zw), packHalf2x16(h1[1].xy), packHalf2x16(h1[1].zw));
+    pcFragColor2 = uvec4(packHalf2x16(h0[2].xy), packHalf2x16(h0[2].zw), packHalf2x16(h1[2].xy), packHalf2x16(h1[2].zw));
+    pcFragColor3 = uvec4(packHalf2x16(h0[3].xy), packHalf2x16(h0[3].zw), packHalf2x16(h1[3].xy), packHalf2x16(h1[3].zw));
+}
+
+#endif
 `;
